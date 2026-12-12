@@ -11,14 +11,18 @@
 //! (pipes, `thor "…" > out.md`, subcommands) they print to stderr/stdout
 //! exactly like `eprintln!`/`println!`/`print!`.
 //!
-//! Scrolling: PgUp/PgDn page through the transcript, shift+↑/↓ move a few
-//! rows, End (or typing at the prompt) returns to the live end. Mouse capture
-//! is deliberately left off so the terminal's own text selection keeps
-//! working; the wheel therefore does not scroll the transcript.
+//! Scrolling: PgUp/PgDn page through the transcript, shift+↑/↓ and the wheel
+//! move a few rows, End (or typing at the prompt) returns to the live end.
+//!
+//! The mouse is reported to thor (button and drag events, SGR coordinates):
+//! a click in the message box places the caret and a drag selects there; a
+//! drag over the transcript selects text, and letting go copies it to the
+//! clipboard. The terminal's own selection is still there with its bypass
+//! key held (option in most macOS terminals, shift elsewhere).
 
 use crate::prompt_ui::{self, BOX, Field, State, Tone};
 use crossterm::cursor::MoveTo;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use crossterm::{execute, queue, terminal};
 use std::collections::VecDeque;
 use std::io::Write;
@@ -241,6 +245,56 @@ impl Transcript {
         self.scroll = 0;
     }
 
+    /// The wrapped row (counted from the top of the transcript) shown in the
+    /// first row of the view, as of the last [`Transcript::view`].
+    pub fn first_row(&self) -> usize {
+        (self.total - self.scroll.min(self.total)).saturating_sub(self.height)
+    }
+
+    /// The plain text between two places in the wrapped transcript, each a
+    /// (row from the top, column), `a` before `b`. Rows of one wrapped line
+    /// are joined back; separate lines keep their line breaks.
+    pub fn copy(&self, a: (usize, usize), b: (usize, usize)) -> String {
+        let mut out = String::new();
+        let mut top = 0;
+        for (i, line) in self.lines.iter().enumerate() {
+            if top > b.0 {
+                break;
+            }
+            let h = self.heights.get(i).copied().unwrap_or(1);
+            if top + h > a.0 {
+                let rows = wrap_marked(line, self.width.max(1));
+                let n = rows.len();
+                for (j, (row, dropped)) in rows.into_iter().enumerate() {
+                    let at = top + j;
+                    if at < a.0 || at > b.0 {
+                        continue;
+                    }
+                    let from = if at == a.0 { a.1 } else { 0 };
+                    let to = if at == b.0 { b.1 } else { usize::MAX };
+                    let mut col = 0;
+                    for t in tokens(&row) {
+                        if let Tok::Ch(c, w) = t {
+                            if (from..to).contains(&col) {
+                                out.push_str(c);
+                            }
+                            col += w;
+                        }
+                    }
+                    if at < b.0 {
+                        if j + 1 == n {
+                            out.push('\n');
+                        } else if dropped {
+                            out.push(' ');
+                        }
+                    }
+                }
+            }
+            top += h;
+        }
+        out
+    }
+
     /// Rows of one page.
     pub fn page(&self) -> usize {
         self.height.saturating_sub(2).max(1)
@@ -346,6 +400,12 @@ fn tokens(line: &str) -> Vec<Tok<'_>> {
 /// room; each row re-opens the styles in effect where it starts and closes
 /// them at its end, so rows can be drawn anywhere on their own.
 pub fn wrap(line: &str, width: usize) -> Vec<String> {
+    wrap_marked(line, width).into_iter().map(|(row, _)| row).collect()
+}
+
+/// [`wrap`], with each row marked true when a space was dropped where it
+/// broke (so joining the rows needs that space back).
+fn wrap_marked(line: &str, width: usize) -> Vec<(String, bool)> {
     let width = width.max(1);
     let mut rows = Vec::new();
     let mut style = String::new();
@@ -354,7 +414,7 @@ pub fn wrap(line: &str, width: usize) -> Vec<String> {
     let mut w = 0;
     // Where the row may break: tokens kept, their width, styles there.
     let mut brk: Option<(usize, usize, String)> = None;
-    let emit = |prefix: &str, row: &[Tok], rows: &mut Vec<String>| {
+    let emit = |prefix: &str, row: &[Tok], dropped: bool, rows: &mut Vec<(String, bool)>| {
         let mut s = prefix.to_owned();
         let mut styled = !prefix.is_empty();
         for t in row {
@@ -369,7 +429,7 @@ pub fn wrap(line: &str, width: usize) -> Vec<String> {
         if styled {
             s.push_str("\x1b[0m");
         }
-        rows.push(s);
+        rows.push((s, dropped));
     };
     for t in tokens(line) {
         match t {
@@ -380,18 +440,18 @@ pub fn wrap(line: &str, width: usize) -> Vec<String> {
             Tok::Ch(c, cw) => {
                 if w + cw > width && w > 0 {
                     if c == " " {
-                        emit(&prefix, &row, &mut rows);
+                        emit(&prefix, &row, true, &mut rows);
                         (row, prefix, w, brk) = (Vec::new(), style.clone(), 0, None);
                         continue;
                     }
                     match brk.take() {
                         Some((at, bw, st)) if at < row.len() => {
                             let tail = row.split_off(at);
-                            emit(&prefix, &row, &mut rows);
+                            emit(&prefix, &row, false, &mut rows);
                             (row, prefix, w) = (tail, st, w - bw);
                         }
                         _ => {
-                            emit(&prefix, &row, &mut rows);
+                            emit(&prefix, &row, false, &mut rows);
                             (row, prefix, w) = (Vec::new(), style.clone(), 0);
                         }
                     }
@@ -404,8 +464,38 @@ pub fn wrap(line: &str, width: usize) -> Vec<String> {
             }
         }
     }
-    emit(&prefix, &row, &mut rows);
+    emit(&prefix, &row, false, &mut rows);
     rows
+}
+
+/// `row` with columns `from..to` in reverse video (a selection).
+fn highlight(row: &str, from: usize, to: usize) -> String {
+    let mut out = String::new();
+    let (mut col, mut on) = (0, false);
+    for t in tokens(row) {
+        match t {
+            Tok::Sgr(q) => {
+                out.push_str(q);
+                // A style change (or reset) inside the selection must not end it.
+                if on {
+                    out.push_str("\x1b[7m");
+                }
+            }
+            Tok::Ch(c, w) => {
+                let want = (from..to).contains(&col);
+                if want != on {
+                    out.push_str(if want { "\x1b[7m" } else { "\x1b[27m" });
+                    on = want;
+                }
+                out.push_str(c);
+                col += w;
+            }
+        }
+    }
+    if on {
+        out.push_str("\x1b[27m");
+    }
+    out
 }
 
 /// Columns `s` takes on screen, style codes not counted.
@@ -434,11 +524,46 @@ pub fn active() -> bool {
     UI.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
-/// The prompt being edited, as shown in the box.
-struct PromptView {
-    buf: String,
-    sel: usize,
-    notice: bool,
+/// Text selected in the transcript with the mouse: from `a` to `b`, each a
+/// (wrapped row from the top, column), in the order they were dragged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Selection {
+    a: (usize, usize),
+    b: (usize, usize),
+    /// The transcript width the rows are counted at.
+    width: usize,
+    /// It is on the clipboard.
+    copied: bool,
+}
+
+impl Selection {
+    /// Both ends, the earlier first.
+    fn ordered(&self) -> ((usize, usize), (usize, usize)) {
+        (self.a.min(self.b), self.a.max(self.b))
+    }
+}
+
+/// What a mouse drag that is under way started on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dragging {
+    Nothing,
+    Prompt,
+    Transcript,
+}
+
+/// Where the last frame put things, for finding what the mouse is on.
+#[derive(Debug, Clone, Copy, Default)]
+struct Geometry {
+    /// Rows of transcript at the top of the screen.
+    text_rows: usize,
+    /// The message being edited: its first screen row, rows shown, the first
+    /// wrapped row shown and the wrap width.
+    prompt: Option<(usize, usize, usize, usize)>,
+}
+
+/// Rows of message the box shows at most on a screen `rows` high.
+fn box_room(rows: usize) -> usize {
+    (rows / 4).clamp(1, 8)
 }
 
 /// Everything on screen besides the terminal itself.
@@ -448,7 +573,12 @@ pub struct Ui {
     state: State,
     fields: Vec<Field>,
     /// At the prompt: the line being typed.
-    prompt: Option<PromptView>,
+    prompt: Option<prompt_ui::View>,
+    /// The first wrapped row of the message shown in the box.
+    prompt_top: usize,
+    geometry: Geometry,
+    selection: Option<Selection>,
+    dragging: Dragging,
     /// A permission question is waiting: the answer typed so far.
     answer: Option<String>,
     /// A picker's lines, drawn above the box.
@@ -470,6 +600,10 @@ impl Ui {
             state: State::Ready,
             fields: Vec::new(),
             prompt: None,
+            prompt_top: 0,
+            geometry: Geometry::default(),
+            selection: None,
+            dragging: Dragging::Nothing,
             answer: None,
             overlay: Vec::new(),
             dirty: true,
@@ -505,6 +639,9 @@ impl Ui {
         if up > 0 {
             fields.insert(0, Field::new("VIEW", format!("SCROLLED UP {up} LINES · End returns to live"), Tone::Busy));
         }
+        if self.selection.is_some_and(|s| s.copied) {
+            fields.insert(0, Field::new("SELECTION", "COPIED TO THE CLIPBOARD · click to clear", Tone::Good));
+        }
         prompt_ui::panel_rows(self.p, &self.state, &fields, cols)
     }
 
@@ -519,7 +656,22 @@ impl Ui {
     pub fn frame(&mut self, cols: u16, rows: u16) -> Vec<u8> {
         let p = self.p;
         let (cw, rh) = (cols.max(1) as usize, rows as usize);
-        let boxh = BOX as usize;
+        // The message being edited, wrapped: the box grows with it, up to a
+        // share of the screen, and shows the rows around the caret.
+        let wrap_at = prompt_ui::wrap_width(cw);
+        let editing = if self.overlay.is_empty() { self.prompt.clone() } else { None };
+        let message = editing.as_ref().map(|pv| {
+            let rows = prompt_ui::layout(&pv.buf, wrap_at);
+            let caret = prompt_ui::caret_at(&pv.buf, &rows, pv.cur);
+            (rows, caret)
+        });
+        let shown = message.as_ref().map_or(1, |(rows, _)| rows.len().min(box_room(rh)));
+        if let Some((rows, (caret_row, _))) = &message {
+            let top = self.prompt_top.min(rows.len() - shown).min(*caret_row);
+            self.prompt_top = top.max((caret_row + 1).saturating_sub(shown));
+        }
+        let top = self.prompt_top;
+        let boxh = shown + 2;
         // Panel and the rows above the box share what is left after the box
         // and a few transcript rows.
         let room = rh.saturating_sub(boxh + 4).max(1);
@@ -535,7 +687,7 @@ impl Ui {
         let above: Vec<String> = if !self.overlay.is_empty() {
             self.overlay.iter().take(above_room).cloned().collect()
         } else if let Some(pv) = &self.prompt {
-            let mut m = prompt_ui::menu_rows(p, &pv.buf, pv.sel, cw.saturating_sub(1));
+            let mut m = pv.menu_rows(p, cw.saturating_sub(1));
             let cap = (rh / 3).max(1).min(above_room);
             if m.len() > cap {
                 // Keep the highlighted row in view.
@@ -549,6 +701,12 @@ impl Ui {
         };
         let text_rows = rh.saturating_sub(above.len() + boxh + panel.len());
         let view = self.t.view(cw, text_rows);
+        let first = self.t.first_row();
+        // A selection made at another width no longer points at the same text.
+        if self.selection.is_some_and(|s| s.width != cw) {
+            self.selection = None;
+        }
+        let marked = self.selection.map(|s| s.ordered());
 
         let mut out: Vec<u8> = Vec::with_capacity(cw * rh * 2);
         // Synchronized update where supported; hide the cursor while drawing.
@@ -568,40 +726,66 @@ impl Ui {
             *row += 1;
         };
         for i in 0..text_rows {
-            put(&mut out, &mut row, view.get(i).map(String::as_str).unwrap_or(""));
+            let text = view.get(i).map(String::as_str).unwrap_or("");
+            match marked {
+                Some((a, b)) if (a.0..=b.0).contains(&(first + i)) && a != b => {
+                    let from = if first + i == a.0 { a.1 } else { 0 };
+                    let to = if first + i == b.0 { b.1 } else { usize::MAX };
+                    put(&mut out, &mut row, &highlight(text, from, to));
+                }
+                _ => put(&mut out, &mut row, text),
+            }
         }
         for a in &above {
             put(&mut out, &mut row, a);
         }
-        // The box: title by what thor is doing, then the line inside it.
-        let (title, text, hint, cursor) = if !self.overlay.is_empty() {
-            (self.state.box_title(), String::new(), "answer the menu above · enter select · esc cancel".to_owned(), false)
-        } else if let Some(pv) = &self.prompt {
-            let hint = if let Some(h) = self.state.prompt_hint() {
-                h
-            } else if pv.notice {
-                "ctrl-c aborts the model but never quits · /quit or ctrl-d to leave".to_owned()
+        // The box: title by what thor is doing, then the rows inside it and
+        // where the cursor goes (row of the body, column).
+        let dim = |hint: &str| p.dim(&prompt_ui::cut(hint, cw.saturating_sub(5)));
+        let title = self.state.box_title();
+        let (title, body, cursor): (String, Vec<String>, Option<(usize, usize)>) = if !self.overlay.is_empty() {
+            (title, vec![dim("answer the menu above · enter select · esc cancel")], None)
+        } else if let (Some(pv), Some((rows, (caret_row, caret_col)))) = (&editing, &message) {
+            if pv.buf.is_empty() {
+                let hint = if let Some(h) = self.state.prompt_hint() {
+                    h
+                } else if pv.notice {
+                    "ctrl-c aborts the model but never quits · /quit or ctrl-d to leave".to_owned()
+                } else {
+                    "message thor · / for commands · /help explains everything".to_owned()
+                };
+                // The caret sits on the hint's first letter.
+                let hint = prompt_ui::cut(&hint, cw.saturating_sub(5));
+                let head = hint.chars().next().map_or(0, char::len_utf8);
+                (title, vec![format!("\x1b[7m{}\x1b[27m{}", p.dim(&hint[..head]), p.dim(&hint[head..]))], Some((0, 0)))
             } else {
-                "message thor · / for commands · /help explains everything".to_owned()
-            };
-            (self.state.box_title(), prompt_ui::visible(&pv.buf, cw.saturating_sub(6).max(8)), hint, true)
+                let body = (top..top + shown)
+                    .map(|r| prompt_ui::paint_row(&pv.buf, rows[r], (r == *caret_row).then_some(pv.cur), pv.marked))
+                    .collect();
+                (title, body, Some((caret_row - top, *caret_col)))
+            }
         } else if let Some(a) = &self.answer {
             let shown = prompt_ui::visible(a, cw.saturating_sub(6).max(8));
-            (self.state.box_title(), shown, "type a, A or d here and press enter · ctrl-c aborts the model".to_owned(), true)
+            let at = shown.width();
+            let body = if shown.is_empty() { dim("type a, A or d here and press enter · ctrl-c aborts the model") } else { shown };
+            (title, vec![body], Some((0, at)))
         } else if self.state == State::Ready {
-            ("MESSAGE".to_owned(), String::new(), "one moment…".to_owned(), false)
+            ("MESSAGE".to_owned(), vec![dim("one moment…")], None)
         } else if let Some(h) = self.state.prompt_hint() {
-            (self.state.box_title(), String::new(), h, false)
+            (title, vec![dim(&h)], None)
         } else {
-            let hint = "the agent is working · ctrl-c aborts the model · thor keeps running".to_owned();
-            (self.state.box_title(), String::new(), hint, false)
+            (title, vec![dim("the agent is working · ctrl-c aborts the model · thor keeps running")], None)
         };
         put(&mut out, &mut row, &prompt_ui::box_top(p, &title, cw));
-        let line_row = row;
-        let shown = if text.is_empty() { p.dim(&prompt_ui::cut(&hint, cw.saturating_sub(5))) } else { text.clone() };
-        put(&mut out, &mut row, &format!("{} {} {}", p.red("│"), p.red("›"), shown));
-        let _ = queue!(out, MoveTo(cols.saturating_sub(1), line_row));
-        out.extend_from_slice(p.red("│").as_bytes());
+        let body_row = row;
+        for (i, text) in body.iter().enumerate() {
+            let at = row;
+            // The marker leads the message's first row only.
+            let lead = if i == 0 && top == 0 { p.red("›") } else { " ".to_owned() };
+            put(&mut out, &mut row, &format!("{} {} {}", p.red("│"), lead, text));
+            let _ = queue!(out, MoveTo(cols.saturating_sub(1), at));
+            out.extend_from_slice(p.red("│").as_bytes());
+        }
         put(&mut out, &mut row, &prompt_ui::box_bottom(p, cw));
         for r in &panel {
             put(&mut out, &mut row, r);
@@ -610,13 +794,80 @@ impl Ui {
         while (row as usize) < rh {
             put(&mut out, &mut row, "");
         }
-        if cursor {
-            let at = (4 + text.width()).min(cw.saturating_sub(2)) as u16;
-            let _ = queue!(out, MoveTo(at, line_row));
+        self.geometry = Geometry {
+            text_rows,
+            prompt: editing.as_ref().map(|_| (body_row as usize, body.len(), top, wrap_at)),
+        };
+        if let Some((r, c)) = cursor {
+            // The terminal's cursor follows the caret, so an input method
+            // composes in the right place.
+            let at = (4 + c).min(cw.saturating_sub(2)) as u16;
+            let _ = queue!(out, MoveTo(at, body_row + r as u16));
             out.extend_from_slice(b"\x1b[?25h");
         }
         out.extend_from_slice(b"\x1b[?2026l");
         out
+    }
+
+    /// A left-button event at column `x`, row `y`. Returns true when it is
+    /// for the message box, whose editor then handles it; a drag over the
+    /// transcript selects text here and copies it when the button is let go.
+    fn mouse(&mut self, kind: MouseEventKind, x: usize, y: usize) -> bool {
+        let g = self.geometry;
+        match kind {
+            MouseEventKind::Down(_) => {
+                self.selection = None;
+                self.dragging = match g.prompt {
+                    Some((row, shown, ..)) if (row..row + shown).contains(&y) => Dragging::Prompt,
+                    _ if y < g.text_rows => {
+                        let at = (self.t.first_row() + y, x);
+                        self.selection = Some(Selection { a: at, b: at, width: self.t.width, copied: false });
+                        Dragging::Transcript
+                    }
+                    _ => Dragging::Nothing,
+                };
+            }
+            MouseEventKind::Drag(_) if self.dragging == Dragging::Transcript => {
+                // Dragging past the top or bottom scrolls on.
+                if y == 0 {
+                    self.t.scroll_by(1);
+                } else if y >= g.text_rows {
+                    self.t.scroll_by(-1);
+                }
+                let at = (self.t.first_row() + y.min(g.text_rows.saturating_sub(1)), x);
+                if let Some(s) = self.selection.as_mut() {
+                    s.b = at;
+                }
+            }
+            MouseEventKind::Up(_) if self.dragging == Dragging::Transcript => {
+                self.dragging = Dragging::Nothing;
+                let text = self.selection.map(|s| s.ordered()).map(|(a, b)| self.t.copy(a, b)).unwrap_or_default();
+                if text.is_empty() {
+                    self.selection = None;
+                } else {
+                    copy_to_clipboard(&text);
+                    if let Some(s) = self.selection.as_mut() {
+                        s.copied = true;
+                    }
+                }
+            }
+            MouseEventKind::Up(_) if self.dragging == Dragging::Prompt => {
+                self.dragging = Dragging::Nothing;
+                return true;
+            }
+            _ => {}
+        }
+        self.dragging == Dragging::Prompt
+    }
+
+    /// The byte of the message under column `x`, row `y` (the nearest row of
+    /// the box when `y` is outside it). None when no message is being edited.
+    fn prompt_index(&self, x: usize, y: usize) -> Option<usize> {
+        let (row, shown, top, wrap_at) = self.geometry.prompt?;
+        let pv = self.prompt.as_ref()?;
+        let rows = prompt_ui::layout(&pv.buf, wrap_at);
+        let r = (top + y.clamp(row, row + shown.max(1) - 1) - row).min(rows.len() - 1);
+        Some(prompt_ui::index_at(&pv.buf, &rows, r, x.saturating_sub(4)))
     }
 }
 
@@ -627,6 +878,9 @@ fn fit(s: &str, cols: usize) -> String {
 
 /// The full-screen session. Dropping it gives the terminal back as it was.
 pub struct Session;
+
+const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
 
 /// Take over the screen: alternate screen, raw mode, thor's colours when
 /// `dark`, and `splash` as the first lines of the transcript. Fails on a
@@ -645,10 +899,11 @@ pub fn enter(p: Painter, dark: bool, splash: &[String]) -> std::io::Result<Sessi
     ON.store(true, Ordering::SeqCst);
     DARK.store(dark, Ordering::SeqCst);
     let mut err = std::io::stderr();
-    // Alternate screen, bracketed paste, and no "wheel sends arrow keys" in
-    // the alternate screen (DECSET 1007 off), where it would recall history.
+    // Alternate screen, bracketed paste (so pasted and dropped-in text is
+    // told apart from typed keys), no "wheel sends arrow keys" (DECSET 1007
+    // off), and the mouse: buttons and drags (1000, 1002) in SGR form (1006).
     execute!(err, terminal::EnterAlternateScreen, event::EnableBracketedPaste)?;
-    write!(err, "\x1b[?1007l")?;
+    write!(err, "\x1b[?1007l{MOUSE_ON}")?;
     if dark {
         prompt_ui::paint_terminal(&mut err)?;
     }
@@ -686,7 +941,7 @@ fn restore() {
         return;
     }
     let mut err = std::io::stderr();
-    let _ = write!(err, "\x1b[0m\x1b[?25h\x1b[?2026l");
+    let _ = write!(err, "\x1b[0m\x1b[?25h\x1b[?2026l{MOUSE_OFF}");
     let _ = execute!(err, event::DisableBracketedPaste, terminal::LeaveAlternateScreen);
     let _ = terminal::disable_raw_mode();
     if DARK.swap(false, Ordering::SeqCst) {
@@ -745,18 +1000,77 @@ pub fn prompt_begin(state: &State, fields: &[Field]) {
         u.state = state.clone();
         u.fields = fields.to_vec();
         u.answer = None;
-        u.prompt = Some(PromptView { buf: String::new(), sel: 0, notice: false });
+        u.prompt = Some(prompt_ui::View::default());
+        u.prompt_top = 0;
         u.render();
     });
 }
 
-/// The line in the box changed; typing also returns to the live end.
-pub fn prompt_update(buf: &str, sel: usize, notice: bool) {
+/// The message in the box changed; typing also returns to the live end.
+pub fn prompt_update(view: prompt_ui::View) {
     with(|u| {
-        u.prompt = Some(PromptView { buf: buf.to_owned(), sel, notice });
+        u.prompt = Some(view);
         u.t.follow();
         u.render();
     });
+}
+
+/// The byte of the message being edited under screen column `x`, row `y`.
+pub fn prompt_index(x: u16, y: u16) -> Option<usize> {
+    with(|u| u.prompt_index(x as usize, y as usize)).flatten()
+}
+
+/// Put `text` on the clipboard: through the terminal (OSC 52, which also
+/// reaches the local clipboard over ssh) and, when thor runs on this
+/// machine, with the system's own copy command, for terminals without OSC 52.
+pub fn copy_to_clipboard(text: &str) {
+    if cfg!(test) || text.is_empty() {
+        return;
+    }
+    {
+        let mut err = std::io::stderr().lock();
+        let _ = write!(err, "\x1b]52;c;{}\x07", base64(text.as_bytes()));
+        let _ = err.flush();
+    }
+    if std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some() {
+        return;
+    }
+    let text = text.to_owned();
+    std::thread::spawn(move || {
+        use std::process::{Command, Stdio};
+        let tools: &[&[&str]] =
+            if cfg!(target_os = "macos") { &[&["pbcopy"]] } else { &[&["wl-copy"], &["xclip", "-selection", "clipboard"]] };
+        for tool in tools {
+            let child = Command::new(tool[0])
+                .args(&tool[1..])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            let Ok(mut child) = child else { continue };
+            let wrote = child.stdin.take().is_some_and(|mut i| i.write_all(text.as_bytes()).is_ok());
+            if child.wait().is_ok_and(|s| s.success()) && wrote {
+                break;
+            }
+        }
+    });
+}
+
+/// Standard base64, padded.
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().fold(0u32, |n, b| n << 8 | *b as u32) << (8 * (3 - chunk.len()));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ABC[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 /// The prompt closes (message sent or quitting).
@@ -807,7 +1121,7 @@ pub fn overlay_room() -> Option<usize> {
 }
 
 /// Handle what every screen handles the same way: a resize (redrawn once it
-/// settles), scrolling keys. Returns the event when the caller should see it
+/// settles), scrolling keys and the wheel, selecting transcript text. Returns the event when the caller should see it
 /// too (resizes are passed on so pickers can re-lay their lines out).
 fn common(ev: Event) -> Option<Event> {
     let scroll = |rows: isize| {
@@ -844,6 +1158,22 @@ fn common(ev: Event) -> Option<Event> {
             match m.kind {
                 MouseEventKind::ScrollUp => scroll(3),
                 MouseEventKind::ScrollDown => scroll(-3),
+                MouseEventKind::Down(MouseButton::Left)
+                | MouseEventKind::Drag(MouseButton::Left)
+                | MouseEventKind::Up(MouseButton::Left) => {
+                    // The message box edits with the mouse itself; anywhere
+                    // else a drag selects transcript text.
+                    let for_prompt = with(|u| {
+                        let mine = u.mouse(m.kind, m.column as usize, m.row as usize);
+                        if !mine {
+                            u.render();
+                        }
+                        mine
+                    });
+                    if for_prompt == Some(true) {
+                        return Some(ev);
+                    }
+                }
                 _ => {}
             }
             None
@@ -1099,7 +1429,7 @@ mod tests {
             ui.t.push(&format!("transcript line {i} with some words to wrap around\n"));
         }
         ui.fields = vec![Field::new("MODEL", "m", Tone::Plain), Field::new("CONTEXT", "1%", Tone::Good)];
-        ui.prompt = Some(PromptView { buf: String::new(), sel: 0, notice: false });
+        ui.prompt = Some(prompt_ui::View::default());
         for (cols, rows) in [(120u16, 40u16), (90, 30), (60, 24), (140, 45), (40, 16)] {
             let s = screen(&ui.frame(cols, rows), cols as usize, rows as usize);
             assert_eq!(s.len(), rows as usize);
@@ -1124,7 +1454,7 @@ mod tests {
         ui.t.push("› a message\nsome reply text\n");
         ui.state = State::CutOff("claimed by web (Safari) at 15:12".into());
         ui.fields = vec![Field::new("HOLDER", "CUT OFF - claimed by web (Safari) at 15:12", Tone::Bad)];
-        ui.prompt = Some(PromptView { buf: String::new(), sel: 0, notice: false });
+        ui.prompt = Some(prompt_ui::View::default());
         for (cols, rows) in [(120u16, 30u16), (50, 16)] {
             let s = screen(&ui.frame(cols, rows), cols as usize, rows as usize);
             assert_eq!(s.iter().filter(|l| l.starts_with('┌')).count(), 1, "{s:?}");
@@ -1134,7 +1464,7 @@ mod tests {
             assert!(s[top + 3].contains("STATE") && s[top + 3].contains("CUT OFF"));
         }
         // What is typed still shows in place of the hint.
-        ui.prompt = Some(PromptView { buf: "/claim".into(), sel: 0, notice: false });
+        ui.prompt = Some(prompt_ui::View { buf: "/claim".into(), cur: 6, menu: true, ..Default::default() });
         let s = screen(&ui.frame(80, 20), 80, 20);
         assert!(s.iter().any(|l| l.starts_with("│ › /claim")));
     }
@@ -1144,12 +1474,106 @@ mod tests {
         let mut ui = Ui::new(Painter::plain());
         ui.t.push("› a message\nsome reply text\n");
         ui.fields = (0..12).map(|i| Field::new("READING", format!("value {i} that is fairly long to fill a row"), Tone::Plain)).collect();
-        ui.prompt = Some(PromptView { buf: String::new(), sel: 0, notice: false });
+        ui.prompt = Some(prompt_ui::View::default());
         for (cols, rows) in [(45u16, 16u16), (30, 12), (20, 10)] {
             let s = screen(&ui.frame(cols, rows), cols as usize, rows as usize);
             assert!(s.iter().any(|l| l.contains("MORE READINGS")), "{cols}x{rows}: {s:?}");
             assert_eq!(s.iter().filter(|l| l.starts_with("┌─ MESSAGE")).count(), 1);
         }
+    }
+
+    /// Where a frame leaves the terminal's cursor: (row, column).
+    fn cursor(frame: &[u8]) -> (usize, usize) {
+        let s = String::from_utf8_lossy(frame);
+        let end = s.rfind('H').unwrap();
+        let start = s[..end].rfind("\x1b[").unwrap() + 2;
+        let mut n = s[start..end].split(';').map(|v| v.parse::<usize>().unwrap() - 1);
+        (n.next().unwrap(), n.next().unwrap())
+    }
+
+    fn editing(buf: &str, cur: usize) -> prompt_ui::View {
+        prompt_ui::View { buf: buf.into(), cur, ..Default::default() }
+    }
+
+    #[test]
+    fn the_box_grows_with_the_message_and_follows_the_caret() {
+        let mut ui = Ui::new(Painter::plain());
+        ui.t.push("some reply text\n");
+        // 26 columns wrap at 20: "aaaa bbbb cccc dddd " / "eeee ffff" / "second line".
+        let buf = "aaaa bbbb cccc dddd eeee ffff\nsecond line";
+        ui.prompt = Some(editing(buf, 22));
+        let f = ui.frame(26, 24);
+        let s = screen(&f, 26, 24);
+        let top = s.iter().position(|l| l.starts_with("┌─ MESSAGE")).unwrap();
+        assert_eq!(&s[top + 1..top + 4], ["│ › aaaa bbbb cccc dddd  │", "│   eeee ffff            │", "│   second line          │"]);
+        assert!(s[top + 4].starts_with('└'), "{s:?}");
+        assert_eq!(s.iter().filter(|l| l.starts_with('└')).count(), 1);
+        assert_eq!(cursor(&f), (top + 2, 4 + 2), "the cursor is on the caret, row 2 column 2");
+        assert!(String::from_utf8_lossy(&f).contains("\x1b[7me\x1b[27m"), "the caret's cell is drawn too");
+        // A click on the third row, sixth column of the text is byte 35 ("d l|ine").
+        assert_eq!(ui.prompt_index(4 + 5, top + 3), Some(30 + 5));
+        assert!(ui.mouse(MouseEventKind::Down(MouseButton::Left), 9, top + 3), "the box takes its own clicks");
+        assert_eq!(ui.prompt_index(4 + 5, top + 9), Some(35), "a drag below the box stays on its last row");
+        assert!(ui.mouse(MouseEventKind::Up(MouseButton::Left), 9, top + 9));
+
+        // A long message shows only the rows around the caret.
+        let long = (0..40).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        ui.prompt = Some(editing(&long, long.len()));
+        let s = screen(&ui.frame(40, 24), 40, 24);
+        let top = s.iter().position(|l| l.starts_with("┌─ MESSAGE")).unwrap();
+        let bottom = s.iter().position(|l| l.starts_with('└')).unwrap();
+        assert_eq!(bottom - top - 1, box_room(24));
+        assert!(s[bottom - 1].starts_with("│   line 39"), "{s:?}");
+        assert!(s[top + 1].starts_with("│   line 34"), "no marker once the first row is out of view");
+        ui.prompt = Some(editing(&long, 0));
+        let s = screen(&ui.frame(40, 24), 40, 24);
+        assert!(s.iter().any(|l| l.starts_with("│ › line 0")), "{s:?}");
+        assert!(s.iter().any(|l| l.contains("STATE")));
+    }
+
+    #[test]
+    fn a_drag_over_the_transcript_selects_and_copies() {
+        let mut ui = Ui::new(Painter::plain());
+        ui.t.push("first line\n\x1b[1mbold\x1b[0m words that wrap around the edge\nlast\n");
+        ui.prompt = Some(prompt_ui::View::default());
+        let s = screen(&ui.frame(20, 24), 20, 24);
+        assert_eq!(&s[..4], ["first line", "bold words that wrap", "around the edge", "last"]);
+        let left = MouseButton::Left;
+        // From "line" on row 0 to the end of "around" on row 2.
+        assert!(!ui.mouse(MouseEventKind::Down(left), 6, 0));
+        assert!(!ui.mouse(MouseEventKind::Drag(left), 6, 2));
+        let f = String::from_utf8_lossy(&ui.frame(20, 24)).into_owned();
+        assert!(f.contains("first \x1b[7mline\x1b[27m"), "{f:?}");
+        assert!(f.contains("\x1b[7maround\x1b[27m the edge"), "{f:?}");
+        assert!(!ui.mouse(MouseEventKind::Up(left), 6, 2));
+        let sel = ui.selection.unwrap();
+        assert!(sel.copied);
+        // The wrapped line comes back as one line, with the space it broke at.
+        assert_eq!(ui.t.copy(sel.ordered().0, sel.ordered().1), "line\nbold words that wrap around");
+        assert!(screen(&ui.frame(20, 24), 20, 24).iter().any(|l| l.contains("SELECTION")));
+        // Dragging backwards selects the same text; a plain click clears it.
+        ui.mouse(MouseEventKind::Down(left), 6, 2);
+        ui.mouse(MouseEventKind::Drag(left), 6, 0);
+        let sel = ui.selection.unwrap();
+        assert_eq!(ui.t.copy(sel.ordered().0, sel.ordered().1), "line\nbold words that wrap around");
+        ui.mouse(MouseEventKind::Up(left), 6, 0);
+        ui.mouse(MouseEventKind::Down(left), 3, 3);
+        ui.mouse(MouseEventKind::Up(left), 3, 3);
+        assert_eq!(ui.selection, None);
+        // Wide characters are taken whole.
+        let mut t = Transcript::default();
+        t.push("가나다 abc\n");
+        t.view(40, 5);
+        assert_eq!(t.copy((0, 2), (0, 8)), "나다 a");
+    }
+
+    #[test]
+    fn base64_matches_the_standard() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64("가".as_bytes()), "6rCA");
     }
 
     #[test]

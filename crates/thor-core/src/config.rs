@@ -434,6 +434,81 @@ pub enum LoadError {
     Invalid { path: std::path::PathBuf, err: ConfigError },
 }
 
+/// A model on some endpoint that matches the id typed after `/models`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelHit {
+    pub endpoint: String,
+    pub model: String,
+    /// The model is that endpoint's default.
+    pub is_default: bool,
+}
+
+/// What `/models ID` does with the hits.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ModelChoice {
+    /// One clear answer: use it, switching endpoint if it is elsewhere.
+    Use(ModelHit),
+    /// Several candidates: the user picks.
+    Ask(Vec<ModelHit>),
+    /// No endpoint offers it.
+    Unknown,
+}
+
+/// An id reduced for loose comparison: `opus-5.5` and `claude-opus-5-5` meet
+/// on `opus-5-5`.
+fn loose(id: &str) -> String {
+    id.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect()
+}
+
+/// Models matching `want` among what each endpoint offers. An exact id on any
+/// endpoint rules out partial matches; otherwise ids containing `want`
+/// (ignoring case and punctuation) count.
+pub fn match_models(offers: &[(&Endpoint, Vec<String>)], want: &str) -> Vec<ModelHit> {
+    let hit = |ep: &Endpoint, m: &str| ModelHit {
+        endpoint: ep.name.clone(),
+        model: m.to_owned(),
+        is_default: m == ep.model(),
+    };
+    let exact: Vec<ModelHit> =
+        offers.iter().filter(|(_, ids)| ids.iter().any(|m| m == want)).map(|(ep, _)| hit(ep, want)).collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    let needle = loose(want);
+    let mut hits = Vec::new();
+    for (ep, ids) in offers {
+        let mut found: Vec<&String> = ids.iter().filter(|m| loose(m).contains(&needle)).collect();
+        // An alias and its dated snapshots are one model: keep the alias.
+        if let Some(short) = found.iter().copied().min_by_key(|m| m.len())
+            && found.iter().all(|m| m.starts_with(short.as_str()))
+        {
+            found = vec![short];
+        }
+        hits.extend(found.into_iter().map(|m| hit(ep, m)));
+    }
+    hits
+}
+
+/// Decide between hits. The current endpoint wins, since nothing has to
+/// switch. Among other endpoints a single hit is used; with several, the one
+/// that is its endpoint's default model is used, and failing that the user
+/// is asked.
+pub fn choose_model(hits: Vec<ModelHit>, current: &str) -> ModelChoice {
+    let (mut here, mut others): (Vec<_>, Vec<_>) = hits.into_iter().partition(|h| h.endpoint == current);
+    match (here.len(), others.len()) {
+        (1, _) => return ModelChoice::Use(here.remove(0)),
+        (0, 0) => return ModelChoice::Unknown,
+        (0, 1) => return ModelChoice::Use(others.remove(0)),
+        (0, _) => {}
+        _ => return ModelChoice::Ask(here),
+    }
+    let mut defaults = others.iter().filter(|h| h.is_default);
+    if let (Some(d), None) = (defaults.next(), defaults.next()) {
+        return ModelChoice::Use(d.clone());
+    }
+    ModelChoice::Ask(others)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,6 +560,47 @@ mod tests {
         assert_eq!(ep.model_choices(), ["a", "b"]);
         assert!(!ep.key_required);
         assert_eq!(ep.resolved_headers(), [("X-Title".to_owned(), "thor".to_owned())]);
+    }
+
+    #[test]
+    fn finds_a_model_across_endpoints() {
+        let mk = |name: &str, model: &str| {
+            let mut e = Endpoint::new(name, "http://h", Protocol::Openai);
+            e.model = Some(model.into());
+            e
+        };
+        let (zima, ant, px) = (mk("zima", "qwen2.5:1.5b"), mk("anthropic", "claude-opus-5-5"), mk("pxpipe", "claude-sonnet-5-5"));
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let hit = |e: &str, m: &str, d: bool| ModelHit { endpoint: e.into(), model: m.into(), is_default: d };
+        let two = [(&zima, ids(&["qwen2.5:1.5b"])), (&ant, ids(&["claude-opus-5-5", "claude-opus-5-5-20261101", "claude-sonnet-5-5"]))];
+
+        // A short name finds the model on the other endpoint, alias over snapshot.
+        let hits = match_models(&two, "opus-5.5");
+        assert_eq!(hits, [hit("anthropic", "claude-opus-5-5", true)]);
+        assert_eq!(choose_model(hits, "zima"), ModelChoice::Use(hit("anthropic", "claude-opus-5-5", true)));
+        // The current endpoint wins without asking.
+        let three = [two[0].clone(), two[1].clone(), (&px, ids(&["claude-sonnet-5-5", "claude-opus-5-5"]))];
+        assert_eq!(
+            choose_model(match_models(&three, "claude-opus-5-5"), "pxpipe"),
+            ModelChoice::Use(hit("pxpipe", "claude-opus-5-5", false))
+        );
+        // Two other endpoints offer it: the one whose default it is gets used.
+        assert_eq!(
+            choose_model(match_models(&three, "opus-5.5"), "zima"),
+            ModelChoice::Use(hit("anthropic", "claude-opus-5-5", true))
+        );
+        // Neither has it as the default: ask.
+        let haiku = [two[0].clone(), (&ant, ids(&["claude-haiku-5-5"])), (&px, ids(&["claude-haiku-5-5"]))];
+        assert_eq!(
+            choose_model(match_models(&haiku, "haiku"), "zima"),
+            ModelChoice::Ask(vec![hit("anthropic", "claude-haiku-5-5", false), hit("pxpipe", "claude-haiku-5-5", false)])
+        );
+        // Several on the current endpoint: ask among those only.
+        assert_eq!(
+            choose_model(match_models(&three, "claude"), "anthropic"),
+            ModelChoice::Ask(vec![hit("anthropic", "claude-opus-5-5", true), hit("anthropic", "claude-opus-5-5-20261101", false), hit("anthropic", "claude-sonnet-5-5", false)])
+        );
+        assert_eq!(choose_model(match_models(&three, "gpt-9"), "zima"), ModelChoice::Unknown);
     }
 
     const SAMPLE: &str = r#"

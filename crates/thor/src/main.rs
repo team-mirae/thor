@@ -327,19 +327,22 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
         Some(first)
     };
     loop {
-        let text = match next.take() {
-            Some(t) => t,
+        // `typed`: the line may be a command. Text pasted or dropped into the
+        // box is always a message, even when it starts with a slash.
+        let (text, typed) = match next.take() {
+            Some(t) => (t, true),
             None if !interactive => break,
             None => {
                 host.refresh(&agent);
                 match host.read_prompt().await {
-                    Some(t) if t.trim().is_empty() => continue,
-                    Some(t) => t,
+                    Some(l) if l.text.trim().is_empty() => continue,
+                    Some(l) => (l.text, l.command),
                     None => break,
                 }
             }
         };
-        if text.trim() == "/compact" {
+        let command = if typed { prompt_ui::command(&text) } else { None };
+        if command == Some("compact") {
             if !begin_turn(&store, &mut agent, &mut host, &mut meta, false) {
                 continue;
             }
@@ -378,7 +381,7 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
             }
             continue;
         }
-        if let Some(cmd) = text.trim().strip_prefix('/') {
+        if let Some(cmd) = command {
             let mut words = cmd.split_whitespace();
             match (words.next().unwrap_or(""), words.next()) {
                 ("setup", None) => {
@@ -402,7 +405,7 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
                     continue;
                 }
                 ("models" | "model", arg) => {
-                    models_cmd(p, &mut agent, arg, host.can_take_over()).await;
+                    models_cmd(p, &mut agent, &cfg, arg, host.can_take_over()).await;
                     continue;
                 }
                 ("update", arg) => {
@@ -1045,11 +1048,15 @@ async fn providers_menu(
     }
 }
 
-/// `/models [ID]`: pick the model for this session, optionally saving it as
-/// the endpoint's default.
-async fn models_cmd(p: Painter, agent: &mut Agent, arg: Option<&str>, tty: bool) {
-    let chosen = match arg {
-        Some(id) => id.to_owned(),
+/// `/models [ID]`: pick the model for this session. With ID, the model is
+/// looked up on every endpoint and the session moves to the one offering it.
+async fn models_cmd(p: Painter, agent: &mut Agent, cfg: &Config, arg: Option<&str>, tty: bool) {
+    let here = agent.endpoint.name.clone();
+    let (endpoint, chosen) = match arg {
+        Some(want) => match find_model(p, cfg, &here, want, tty).await {
+            Some(found) => found,
+            None => return,
+        },
         None if !tty => {
             if let Err(e) = setup_ui::print_models(p, &agent.endpoint).await {
                 say!("{} {e}", p.red("error:"));
@@ -1057,7 +1064,7 @@ async fn models_cmd(p: Painter, agent: &mut Agent, arg: Option<&str>, tty: bool)
             return;
         }
         None => match setup_ui::pick_model(p, &agent.endpoint, agent.endpoint.model()).await {
-            Ok(Some(m)) if !m.is_empty() => m,
+            Ok(Some(m)) if !m.is_empty() => (here.clone(), m),
             Ok(_) => return,
             Err(e) => {
                 say!("{} {e:#}", p.red("error:"));
@@ -1065,6 +1072,22 @@ async fn models_cmd(p: Painter, agent: &mut Agent, arg: Option<&str>, tty: bool)
             }
         },
     };
+    if endpoint != here {
+        let Ok(ep) = cfg.endpoint(&endpoint) else { return };
+        agent.endpoint = ep.clone();
+        agent.endpoint.model = Some(chosen.clone());
+        say!(
+            "{}",
+            p.dim(&format!(
+                "  endpoint {} · {} · model {chosen} for this session only",
+                ep.name, ep.base_url
+            ))
+        );
+        if ep.key_required && ep.api_key().is_none() {
+            say!("{}", p.dim("  no API key yet · /auth to set one"));
+        }
+        return;
+    }
     agent.endpoint.model = Some(chosen.clone());
     say!(
         "{}",
@@ -1073,6 +1096,69 @@ async fn models_cmd(p: Painter, agent: &mut Agent, arg: Option<&str>, tty: bool)
             agent.endpoint.name, agent.endpoint.name
         ))
     );
+}
+
+/// Where the model typed after `/models` lives: (endpoint, model id). Looks
+/// at the models each endpoint has in the config and the ones it lists live.
+/// None when the user was asked and did not pick.
+async fn find_model(p: Painter, cfg: &Config, here: &str, want: &str, tty: bool) -> Option<(String, String)> {
+    use thor_core::config::{ModelChoice, choose_model, match_models};
+    let http = thor_core::http_client();
+    // An endpoint that is down or has no key just contributes its config.
+    let live = futures::future::join_all(cfg.endpoints.iter().map(|ep| {
+        let http = &http;
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(4), thor_core::provider::list_models(http, ep))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default()
+        }
+    }))
+    .await;
+    let offers: Vec<(&Endpoint, Vec<String>)> = cfg
+        .endpoints
+        .iter()
+        .zip(live)
+        .map(|(ep, listed)| {
+            let mut ids = ep.model_choices();
+            for m in listed {
+                if !ids.contains(&m) {
+                    ids.push(m);
+                }
+            }
+            (ep, ids)
+        })
+        .collect();
+    match choose_model(match_models(&offers, want), here) {
+        ModelChoice::Use(hit) => Some((hit.endpoint, hit.model)),
+        ModelChoice::Unknown => {
+            say!(
+                "{}",
+                p.dim(&format!("  no endpoint lists a model matching {want} · sending it to {here} as typed"))
+            );
+            Some((here.to_owned(), want.to_owned()))
+        }
+        ModelChoice::Ask(hits) => {
+            let w = hits.iter().map(|h| h.endpoint.len()).max().unwrap_or(0);
+            let rows: Vec<String> = hits.iter().map(|h| format!("{:<w$}  {}", h.endpoint, h.model)).collect();
+            if !tty {
+                say!("{}", p.dim(&format!("  several models match {want}; nothing changed. Pick one with /providers NAME, then /models ID:")));
+                for row in rows.iter().take(20) {
+                    say!("    {row}");
+                }
+                return None;
+            }
+            match tokio::task::block_in_place(|| auth_ui::pick(p, &format!("Which {want}?"), &rows, 0)) {
+                Ok(Some(i)) => hits.get(i).map(|h| (h.endpoint.clone(), h.model.clone())),
+                Ok(None) => None,
+                Err(e) => {
+                    say!("{} {e}", p.red("error:"));
+                    None
+                }
+            }
+        }
+    }
 }
 
 /// `thor setup`: the guided way to add a provider.
@@ -1801,7 +1887,7 @@ struct Cli {
     /// Description of each running `task` call, by call id.
     tasks: std::collections::HashMap<String, String>,
     /// Prompts sent this run, for up/down recall.
-    history: Vec<String>,
+    history: Vec<prompt_ui::Line>,
     /// The readings on the status panel, refreshed at every prompt and turn.
     fields: Vec<prompt_ui::Field>,
     /// What thor is doing, the first reading on the panel.
@@ -2037,7 +2123,9 @@ impl Cli {
         matches!(answer.trim(), "y" | "yes")
     }
 
-    async fn read_prompt(&mut self) -> Option<String> {
+    /// The next message. Its `command` is false when its leading `/` was
+    /// pasted or dropped into the full-screen UI rather than typed.
+    async fn read_prompt(&mut self) -> Option<prompt_ui::Line> {
         self.sync_holding();
         let state = self.holding.state().unwrap_or(prompt_ui::State::Ready);
         if self.screen.is_some() {
@@ -2069,7 +2157,7 @@ impl Cli {
                 }
             };
             if let Some(l) = &line
-                && !l.trim().is_empty()
+                && !l.text.trim().is_empty()
                 && self.history.last() != Some(l)
             {
                 self.history.push(l.clone());
@@ -2089,7 +2177,7 @@ impl Cli {
             };
             // ctrl-c never quits: drop the line and prompt again.
             tokio::select! {
-                l = self.next_line() => return l.map(|s| s.trim_end_matches(['\n', '\r']).to_owned()),
+                l = self.next_line() => return l.map(|s| prompt_ui::Line::typed(s.trim_end_matches(['\n', '\r']))),
                 _ = tokio::signal::ctrl_c() => say!("{}", self.p.dim("  ctrl-c never quits · /quit or ctrl-d to leave")),
                 by = lost => {
                     if !self.sync_holding() {

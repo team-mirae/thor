@@ -57,9 +57,22 @@ impl Endpoint {
         self.api_key_env.as_deref().unwrap_or(self.protocol.default_key_env())
     }
 
-    /// The API key from the environment, if set.
+    /// The API key: the endpoint's environment variable, else the key saved
+    /// with `thor auth`.
     pub fn api_key(&self) -> Option<String> {
-        std::env::var(self.key_env()).ok().filter(|k| !k.is_empty())
+        crate::auth::resolve(std::env::var(self.key_env()).ok(), crate::auth::get(&self.name))
+    }
+
+    /// Where [`Endpoint::api_key`] would find the key.
+    pub fn key_source(&self) -> crate::auth::KeySource {
+        use crate::auth::KeySource;
+        if std::env::var(self.key_env()).is_ok_and(|k| !k.trim().is_empty()) {
+            KeySource::Env(self.key_env().to_owned())
+        } else if crate::auth::get(&self.name).is_some_and(|k| !k.trim().is_empty()) {
+            KeySource::Saved
+        } else {
+            KeySource::None
+        }
     }
 }
 

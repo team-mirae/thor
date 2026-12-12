@@ -5,6 +5,7 @@
 //! captures the answer only.
 
 mod acp;
+mod auth_ui;
 mod store;
 
 use clap::{Parser, Subcommand};
@@ -48,12 +49,30 @@ enum Cmd {
     SelfTest,
     /// List saved sessions.
     Sessions,
+    /// Save, list or remove endpoint API keys. Without a subcommand, opens a picker.
+    Auth {
+        #[command(subcommand)]
+        action: Option<AuthCmd>,
+    },
     /// Speak the Agent Client Protocol on stdin/stdout, for editors.
     Acp {
         /// Endpoint to use, by name.
         #[arg(long, short)]
         endpoint: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum AuthCmd {
+    /// Show where each endpoint gets its key.
+    List,
+    /// Save a key for an endpoint. Prompts (masked) on a terminal, else reads stdin.
+    Set {
+        /// Endpoint name. Without one on a terminal, pick from a list.
+        name: Option<String>,
+    },
+    /// Remove the saved key for an endpoint.
+    Logout { name: String },
 }
 
 #[tokio::main]
@@ -76,6 +95,7 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
         }
         Some(Cmd::SelfTest) => return self_test(&cfg, p).await,
         Some(Cmd::Sessions) => return list_sessions(p),
+        Some(Cmd::Auth { action }) => return auth_cmd(&cfg, action, p),
         Some(Cmd::Acp { endpoint }) => {
             cfg.pick(endpoint.as_deref())?;
             return acp::serve(cfg, endpoint).await;
@@ -117,6 +137,9 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
 
     header(p, &agent, &id);
     let mut host = Cli::new(p, interactive);
+    if interactive && agent.endpoint.api_key().is_none() {
+        eprintln!("{}", p.dim(&format!("  no API key for {} · /auth to set one", agent.endpoint.name)));
+    }
 
     let mut next = if first.trim().is_empty() { None } else { Some(first) };
     loop {
@@ -130,10 +153,17 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
             },
         };
         if let Some(cmd) = text.trim().strip_prefix('/') {
-            if slash(cmd, &mut agent, &cfg, p) {
+            if slash(cmd, &mut agent, &cfg, p, &host) {
                 break;
             }
             continue;
+        }
+        if interactive && agent.endpoint.api_key().is_none() {
+            // Ask now rather than failing the turn; the prompt runs once a key is saved.
+            if !host.can_take_over() || !tokio::task::block_in_place(|| auth_ui::set_key(p, &agent.endpoint))? {
+                eprintln!("{}", p.dim("  not sent: no API key · /auth to set one"));
+                continue;
+            }
         }
         let started = Instant::now();
         let outcome = tokio::select! {
@@ -170,11 +200,36 @@ fn outcome_failed(stop: Option<StopReason>) -> bool {
 }
 
 /// Handle `/command` lines. Returns true to quit.
-fn slash(cmd: &str, agent: &mut Agent, cfg: &Config, p: Painter) -> bool {
+fn slash(cmd: &str, agent: &mut Agent, cfg: &Config, p: Painter, host: &Cli) -> bool {
     let mut parts = cmd.split_whitespace();
     match parts.next().unwrap_or("") {
         "quit" | "exit" | "q" => return true,
+        "auth" | "login" | "key" => {
+            if !host.can_take_over() {
+                eprintln!("{}", p.dim("  /auth needs a terminal; use `thor auth set NAME`"));
+            } else if let Err(e) = tokio::task::block_in_place(|| auth_ui::menu(p, cfg, Some(&agent.endpoint.name))) {
+                eprintln!("{} {e:#}", p.red("error:"));
+            }
+        }
         "endpoint" => match parts.next() {
+            None if host.can_take_over() => {
+                let names: Vec<&str> = cfg.names().collect();
+                let rows: Vec<String> = cfg
+                    .endpoints
+                    .iter()
+                    .map(|e| format!("{:<w$}  {}", e.name, p.dim(&e.base_url), w = names.iter().map(|n| n.len()).max().unwrap_or(4)))
+                    .collect();
+                let start = names.iter().position(|n| *n == agent.endpoint.name).unwrap_or(0);
+                match tokio::task::block_in_place(|| auth_ui::pick_endpoint(p, &rows, start)) {
+                    Ok(Some(i)) => {
+                        let ep = &cfg.endpoints[i];
+                        agent.endpoint = ep.clone();
+                        eprintln!("{}", p.dim(&format!("  endpoint {} · {}", ep.name, ep.base_url)));
+                    }
+                    Ok(None) => {}
+                    Err(e) => eprintln!("{} {e}", p.red("error:")),
+                }
+            }
             None => {
                 for name in cfg.names() {
                     let mark = if name == agent.endpoint.name { "*" } else { " " };
@@ -193,7 +248,7 @@ fn slash(cmd: &str, agent: &mut Agent, cfg: &Config, p: Painter) -> bool {
             agent.history.clear();
             eprintln!("{}", p.dim("  history cleared"));
         }
-        _ => eprintln!("{}", p.dim("  /endpoint [NAME] · /clear · /quit")),
+        _ => eprintln!("{}", p.dim("  /endpoint [NAME] · /auth · /clear · /quit")),
     }
     false
 }
@@ -307,6 +362,11 @@ struct Cli {
     p: Painter,
     interactive: bool,
     lines: mpsc::UnboundedReceiver<String>,
+    /// Asks the reader thread for one more line. The thread only touches
+    /// stdin when asked, so raw-mode pickers can read keys without a race.
+    want: std::sync::mpsc::Sender<()>,
+    /// A line was asked for and has not arrived (e.g. the wait was cancelled).
+    waiting: bool,
     /// Model text is mid-line on stdout.
     text_open: bool,
 }
@@ -314,25 +374,42 @@ struct Cli {
 impl Cli {
     fn new(p: Painter, interactive: bool) -> Self {
         let (tx, lines) = mpsc::unbounded_channel();
+        let (want, want_rx) = std::sync::mpsc::channel::<()>();
         if interactive {
             // A blocking reader thread; the channel closes on EOF (Ctrl+D).
             std::thread::spawn(move || {
-                let mut buf = String::new();
-                while std::io::stdin().read_line(&mut buf).is_ok_and(|n| n > 0) {
-                    if tx.send(std::mem::take(&mut buf)).is_err() {
+                while want_rx.recv().is_ok() {
+                    let mut buf = String::new();
+                    if !std::io::stdin().read_line(&mut buf).is_ok_and(|n| n > 0) || tx.send(buf).is_err() {
                         break;
                     }
                 }
             });
         }
-        Self { p, interactive, lines, text_open: false }
+        Self { p, interactive, lines, want, waiting: false, text_open: false }
+    }
+
+    async fn next_line(&mut self) -> Option<String> {
+        if !self.waiting {
+            self.want.send(()).ok()?;
+            self.waiting = true;
+        }
+        let line = self.lines.recv().await;
+        self.waiting = false;
+        line
+    }
+
+    /// Whether a full-terminal picker may read keys now: both ends are a
+    /// terminal and no line read is in flight.
+    fn can_take_over(&self) -> bool {
+        self.interactive && !self.waiting && std::io::stderr().is_terminal()
     }
 
     async fn read_prompt(&mut self) -> Option<String> {
         eprint!("{} ", self.p.red("›"));
         let _ = std::io::stderr().flush();
         tokio::select! {
-            l = self.lines.recv() => l.map(|s| s.trim_end_matches(['\n', '\r']).to_owned()),
+            l = self.next_line() => l.map(|s| s.trim_end_matches(['\n', '\r']).to_owned()),
             _ = tokio::signal::ctrl_c() => { eprintln!(); None }
         }
     }
@@ -396,7 +473,7 @@ impl Host for Cli {
                     p.red("›")
                 );
                 let _ = std::io::stderr().flush();
-                let Some(line) = self.lines.recv().await else {
+                let Some(line) = self.next_line().await else {
                     eprintln!();
                     return Decision::Deny;
                 };
@@ -406,6 +483,39 @@ impl Host for Cli {
             }
         })
     }
+}
+
+/// `thor auth …`.
+fn auth_cmd(cfg: &Config, action: Option<AuthCmd>, p: Painter) -> anyhow::Result<()> {
+    let tty = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    match action {
+        Some(AuthCmd::List) => auth_ui::list(Painter::detect(false), cfg),
+        Some(AuthCmd::Logout { name }) => {
+            cfg.endpoint(&name)?;
+            if thor_core::auth::remove(&name)? {
+                eprintln!("removed the saved key for {name}");
+            } else {
+                eprintln!("{name} has no saved key");
+            }
+        }
+        Some(AuthCmd::Set { name: Some(name) }) if !tty => {
+            cfg.endpoint(&name)?;
+            let mut key = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut key)?;
+            let path = thor_core::auth::set(&name, &key)?;
+            eprintln!("saved the key for {name} in {}", path.display());
+        }
+        Some(AuthCmd::Set { name: Some(name) }) => {
+            auth_ui::set_key(p, cfg.endpoint(&name)?)?;
+        }
+        Some(AuthCmd::Set { name: None }) | None => {
+            if !tty {
+                anyhow::bail!("no terminal for the picker; use `thor auth set NAME` with the key on stdin");
+            }
+            auth_ui::menu(p, cfg, cfg.default_endpoint.as_deref())?;
+        }
+    }
+    Ok(())
 }
 
 fn parse_answer(line: &str) -> Option<Decision> {

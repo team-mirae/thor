@@ -59,8 +59,8 @@ pub struct TurnOutput {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {
-    #[error("no API key: set {0} in thord's environment")]
-    NoKey(String),
+    #[error("no API key for {name}: run `thor auth` to save one, or set {env}")]
+    NoKey { name: String, env: String },
     #[error("could not reach {url}: {err}")]
     Connect { url: String, err: String },
     #[error("{url} returned {status}: {body}")]
@@ -192,7 +192,7 @@ pub async fn stream_turn(
     tools: &[ToolSpec],
     mut on_text: impl FnMut(&str),
 ) -> Result<TurnOutput, ProviderError> {
-    let key = ep.api_key().ok_or_else(|| ProviderError::NoKey(ep.key_env().to_owned()))?;
+    let key = ep.api_key().ok_or_else(|| ProviderError::NoKey { name: ep.name.clone(), env: ep.key_env().to_owned() })?;
     let url = request_url(ep);
     let body = request_body(ep, system, history, tools);
     let resp = authorize(http.post(&url), ep.protocol, &key)

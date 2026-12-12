@@ -24,6 +24,7 @@ thor runs an agent against any model provider you configure. It has two entry po
 
 - **Any provider.** Any OpenAI- or Anthropic-compatible endpoint, including proxies, can be defined in config with its base URL, key and models.
 - **Anthropic by API key only.** No Claude.ai login, no subscription OAuth, and no wrapping of Claude Code.
+- **Keys are set inside thor.** `thor auth` (or `/auth` in a session) opens an arrow-key list of endpoints and a masked field to paste the key. Keys are saved per endpoint in `~/.local/share/thor/auth.json` (mode 0600). The endpoint's environment variable, such as `ANTHROPIC_API_KEY`, still wins when it is set. For scripts: `thor auth set NAME < keyfile`, `thor auth list` and `thor auth logout NAME`.
 - **Per-user base URL.** On a thord server, each end user can set their own base URL for a provider in their account settings, separate from the operator's server config.
 - **Auth is the operator's.** thord ships one auth module: a stub that allows every request. Operators who need real auth fill it in.
 - **Startup self-test.** When thord starts, it probes itself without valid credentials and warns if anything looks off, such as an unauthenticated request getting through. The checks are fixed rules in code. No model decides.

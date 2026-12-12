@@ -1,6 +1,7 @@
 //! Shared types for `thor` (CLI) and `thord` (daemon).
 
 pub mod agent;
+pub mod auth;
 pub mod config;
 pub mod events;
 pub mod permissions;

@@ -11,7 +11,7 @@
 //! } }
 //! ```
 //!
-//! Sources, later ones winning on a name clash: the operator config's
+//! Sources, later ones winning on a name clash: `thor.toml`'s
 //! `[mcp_servers.<name>]` tables (same keys), `~/.config/thor/mcp.json`, and
 //! `<cwd>/.mcp.json`. A project file arrives with the repository, so its
 //! servers start only after the user has trusted that exact file content
@@ -24,7 +24,7 @@
 //!
 //! Sandbox: stdio servers are ordinary child processes and run outside the
 //! `bash` sandbox, with the user's full privileges. They are programs the
-//! user or operator chose to run, like `thor` itself, so thor adds no
+//! user chose to run, like `thor` itself, so thor adds no
 //! confinement of its own. Their tools are still subject to permission
 //! rules: the subject is the full tool name and, with no matching rule, the
 //! user is asked (see [`crate::permissions`]).
@@ -167,7 +167,7 @@ fn expand(s: &str, var: &dyn Fn(&str) -> Option<String>) -> Result<String, Strin
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Source {
-    /// The operator config's `[mcp_servers]`.
+    /// `[mcp_servers]` in `thor.toml` (shown as `operator`, for compatibility).
     Operator,
     /// `~/.config/thor/mcp.json`.
     User,
@@ -246,7 +246,7 @@ impl Loaded {
     }
 }
 
-/// Gather servers from the operator config, the user file and (when `cwd`
+/// Gather servers from `thor.toml`, the user file and (when `cwd`
 /// is given and the file is trusted) the project file.
 pub fn load(operator: &BTreeMap<String, ServerConfig>, cwd: Option<&Path>, trust: &Trust) -> Loaded {
     let mut out = Loaded::default();

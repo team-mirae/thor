@@ -1831,6 +1831,7 @@ dependencies = [
  "futures",
  "globset",
  "ignore",
+ "libc",
  "regex",
  "reqwest",
  "serde",

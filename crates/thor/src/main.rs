@@ -8,7 +8,6 @@ mod acp;
 mod auth_ui;
 mod prompt_ui;
 mod setup_ui;
-mod store;
 
 use clap::{Parser, Subcommand};
 use futures::future::BoxFuture;
@@ -21,21 +20,22 @@ use thor_core::config::{Config, Endpoint};
 use thor_core::events::{Decision, EventKind, StopReason};
 use thor_core::mcp::{self, McpClients};
 use thor_core::permissions::Rules;
+use thor_core::store::{Interface, Meta, Recorder, Saved, State, Store, TurnLock};
 use thor_core::term::Painter;
 use tokio::sync::mpsc;
 
 #[derive(Parser)]
-#[command(name = "thor", version, about = "Run a coding agent against the endpoints your operator configured")]
+#[command(name = "thor", version, about = "Run a coding agent against the endpoints in your thor.toml")]
 struct Args {
     #[command(subcommand)]
     cmd: Option<Cmd>,
-    /// Endpoint to use, by name (see `thor endpoints`). Defaults to the operator's default.
+    /// Endpoint to use, by name (see `thor endpoints`). Defaults to the config's default.
     #[arg(long, short)]
     endpoint: Option<String>,
     /// Continue a saved session by id or unique id prefix.
     #[arg(long, short)]
     resume: Option<String>,
-    /// Operator config. Default: $THOR_CONFIG, /etc/thor/thord.toml, ~/.config/thor/thord.toml.
+    /// Config file. Default: $THOR_CONFIG, ~/.config/thor/thor.toml, /etc/thor/thord.toml (read-only).
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     /// Working directory for the agent. Default: the current directory.
@@ -56,7 +56,7 @@ enum Cmd {
     Setup,
     /// List the models an endpoint offers.
     Models {
-        /// Endpoint name. Defaults to the operator's default.
+        /// Endpoint name. Defaults to the config's default.
         name: Option<String>,
     },
     /// Probe each endpoint with a fake key; no model calls.
@@ -83,7 +83,7 @@ enum Cmd {
         #[arg(long, short)]
         endpoint: Option<String>,
     },
-    /// MCP servers: from the operator config, ~/.config/thor/mcp.json and ./.mcp.json.
+    /// MCP servers: from thor.toml, ~/.config/thor/mcp.json and ./.mcp.json.
     Mcp {
         #[command(subcommand)]
         cmd: McpCmd,
@@ -201,11 +201,13 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
     let cwd = resolve_cwd(args.cwd)?;
     let rules = Rules::load_user()?;
 
+    // The session store shared with thord (the web UI) and thor acp (editors).
+    let store = Store::open_default()?;
     let saved = match &args.resume {
-        Some(prefix) => Some(store::load(prefix)?),
+        Some(prefix) => Some(store.find(prefix)?),
         None => None,
     };
-    let choice = args.endpoint.as_deref().or(saved.as_ref().map(|s| s.endpoint.as_str()));
+    let choice = args.endpoint.as_deref().or(saved.as_ref().map(|s| s.session.endpoint.as_str()));
     let endpoint = cfg.pick(choice)?.clone();
 
     let interactive = std::io::stdin().is_terminal();
@@ -226,15 +228,14 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
 
     let mut agent = Agent::new(thor_core::http_client(), endpoint, cwd, rules);
     agent.compaction = cfg.compaction;
-    let id = match saved {
+    let mut meta = match saved {
         Some(s) => {
-            agent.history = s.history;
-            agent.usage.input_tokens = s.input_tokens;
-            agent.usage.output_tokens = s.output_tokens;
-            s.id
+            s.restore_into(&mut agent);
+            s.session
         }
-        None => store::new_id(),
+        None => Meta::new(&store.new_id(), &agent.endpoint.name, agent.endpoint.model(), &agent.cwd, Interface::Cli),
     };
+    let id = meta.id.clone();
     agent.session_id = id.clone();
 
     let full = interactive && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
@@ -255,6 +256,7 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
     }
     let mut host = Cli::new(p, interactive);
     host.screen = screen;
+    host.rec = Some(Recorder::open(&store, &id));
     agent.mcp = start_mcp(&cfg, &agent.cwd, &mut host).await?;
     if interactive && agent.endpoint.key_required && agent.endpoint.api_key().is_none() {
         eprintln!("{}", p.dim(&format!("  no API key for {} · /auth to set one", agent.endpoint.name)));
@@ -275,17 +277,31 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
             }
         };
         if text.trim() == "/compact" {
+            let Some(lock) = begin_turn(&store, &mut agent, &mut host, &mut meta, false) else { continue };
             host.refresh(&agent);
             host.set_state(prompt_ui::State::Compacting);
             let outcome = tokio::select! {
                 r = agent.compact(&mut host) => Some(r),
                 _ = tokio::signal::ctrl_c() => None,
             };
-            match outcome {
-                Some(Ok(true)) => store::save(&id, &agent)?,
-                Some(Ok(false)) => eprintln!("{}", p.dim("  nothing to compact yet")),
-                Some(Err(e)) => eprintln!("{} {e}", p.red("error:")),
-                None => eprintln!("{}", p.dim("  stopped")),
+            let state = match outcome {
+                Some(Ok(true)) => State::Idle,
+                Some(Ok(false)) => {
+                    eprintln!("{}", p.dim("  nothing to compact yet"));
+                    State::Idle
+                }
+                Some(Err(e)) => {
+                    host.record(EventKind::Error { message: e.clone() });
+                    eprintln!("{} {e}", p.red("error:"));
+                    State::Error
+                }
+                None => {
+                    eprintln!("{}", p.dim("  stopped"));
+                    State::Idle
+                }
+            };
+            if store.exists(&id) {
+                end_turn(&store, &mut meta, &agent, state, lock)?;
             }
             continue;
         }
@@ -344,6 +360,12 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
                 continue;
             }
         }
+        let Some(lock) = begin_turn(&store, &mut agent, &mut host, &mut meta, true) else {
+            if !interactive {
+                std::process::exit(1);
+            }
+            continue;
+        };
         let started = Instant::now();
         host.refresh(&agent);
         host.set_state(prompt_ui::State::Thinking);
@@ -365,7 +387,14 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
         if stop == Some(StopReason::MaxTurns) {
             eprintln!("{}", p.red(&format!("  stopped after {} model calls", thor_core::agent::MAX_TURNS)));
         }
-        store::save(&id, &agent)?;
+        let state = match stop {
+            Some(reason) => {
+                host.record(EventKind::TurnDone { stop_reason: reason });
+                if reason == StopReason::Stopped { State::Stopped } else { State::Idle }
+            }
+            None => State::Error,
+        };
+        end_turn(&store, &mut meta, &agent, state, lock)?;
         footer(p, &agent, &id, started);
         if !interactive {
             if outcome_failed(stop) {
@@ -374,6 +403,56 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
             break;
         }
     }
+    Ok(())
+}
+
+/// Start a turn (or a compaction) on the shared session: take its turn
+/// lock, continue from whatever another interface (thord, thor acp) saved
+/// since, and save it as running here. Prints why and returns None if
+/// another interface is running it. With `create` false, a session that was
+/// never saved stays unsaved.
+fn begin_turn(store: &Store, agent: &mut Agent, host: &mut Cli, meta: &mut Meta, create: bool) -> Option<TurnLock> {
+    let p = host.p;
+    let lock = match store.lock(&meta.id, Interface::Cli) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("{} {e}", p.red("error:"));
+            return None;
+        }
+    };
+    let exists = store.exists(&meta.id);
+    if let Some(rec) = host.rec.as_mut() {
+        let before = agent.endpoint.clone();
+        if thor_core::store::sync_before_turn(store, agent, rec, meta) {
+            // Keep the endpoint chosen here; the history is the shared one.
+            agent.endpoint = before;
+            eprintln!("{}", p.dim("  this session changed in another interface; continuing from its latest state"));
+        }
+    }
+    if exists && meta.endpoint != agent.endpoint.name {
+        host.record(EventKind::EndpointChanged { endpoint: agent.endpoint.name.clone() });
+    }
+    if exists || create {
+        meta.state = State::Running;
+        meta.interface = Interface::Cli;
+        if let Err(e) = save_session(store, meta, agent) {
+            eprintln!("{} {e}", p.red("error:"));
+        }
+    }
+    Some(lock)
+}
+
+/// Save the session in `state` and release the turn lock.
+fn end_turn(store: &Store, meta: &mut Meta, agent: &Agent, state: State, lock: TurnLock) -> anyhow::Result<()> {
+    meta.state = state;
+    let r = save_session(store, meta, agent);
+    drop(lock);
+    r
+}
+
+fn save_session(store: &Store, meta: &mut Meta, agent: &Agent) -> anyhow::Result<()> {
+    meta.update_from(agent);
+    store.save(&Saved { session: meta.clone(), history: agent.history.clone() })?;
     Ok(())
 }
 
@@ -820,7 +899,7 @@ fn print_endpoints(cfg: &Config, path: &std::path::Path, p: Painter) {
     }
     println!(
         "{}",
-        p.dim(&format!("* default, set by the operator in {} · pick one with --endpoint NAME", path.display()))
+        p.dim(&format!("* default, set in {} · pick one with --endpoint NAME", path.display()))
     );
 }
 
@@ -852,15 +931,27 @@ async fn self_test(cfg: &Config, p: Painter) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `thor sessions`: every session in the shared store, whichever interface
+/// (thor, the web UI, an editor) ran it last.
 fn list_sessions(p: Painter) -> anyhow::Result<()> {
-    let list = store::list()?;
+    let list = Store::open_default()?.list();
     if list.is_empty() {
         eprintln!("{}", p.dim("no saved sessions"));
     }
     for s in list {
-        println!("{}  {}  {:<12}  {}", s.id, s.updated_at[..16].replace('T', " "), s.endpoint, s.title);
+        let when = s.updated_at.get(..16).unwrap_or(&s.updated_at).replace('T', " ");
+        let running = if matches!(s.state, State::Running | State::Waiting) { "  (running)" } else { "" };
+        println!("{}  {}  {:<4}  {:<12}  {}{running}", s.id, when, interface_name(s.interface), s.endpoint, s.title);
     }
     Ok(())
+}
+
+fn interface_name(i: Interface) -> &'static str {
+    match i {
+        Interface::Cli => "cli",
+        Interface::Web => "web",
+        Interface::Acp => "acp",
+    }
 }
 
 /// Everything the prompt panel shows about the session, as label/value rows.
@@ -1105,6 +1196,11 @@ struct Cli {
     window: u64,
     /// A release installed by /update this run, applied on the next start.
     staged: Option<String>,
+    /// Appends every event to the session's log in the shared store, so the
+    /// web UI and editors can show this session's full feed.
+    rec: Option<Recorder>,
+    /// A failed write to the log was reported already.
+    rec_failed: bool,
 }
 
 impl Cli {
@@ -1122,7 +1218,19 @@ impl Cli {
                 }
             });
         }
-        Self { p, interactive, lines, want, waiting: false, text_open: false, screen: None, tasks: Default::default(), history: Vec::new(), fields: Vec::new(), state: prompt_ui::State::Ready, window: 0, staged: None }
+        Self { p, interactive, lines, want, waiting: false, text_open: false, screen: None, tasks: Default::default(), history: Vec::new(), fields: Vec::new(), state: prompt_ui::State::Ready, window: 0, staged: None, rec: None, rec_failed: false }
+    }
+
+    /// Append an event to the session's log.
+    fn record(&mut self, ev: EventKind) {
+        let Some(rec) = self.rec.as_mut() else { return };
+        if let Err(e) = rec.record(ev)
+            && !self.rec_failed
+        {
+            self.rec_failed = true;
+            self.end_text();
+            eprintln!("{} could not save the session's events: {e}", self.p.red("error:"));
+        }
     }
 
     /// Re-read every panel reading from the agent.
@@ -1227,6 +1335,7 @@ impl Cli {
 
 impl Host for Cli {
     fn emit(&mut self, ev: EventKind) {
+        self.record(ev.clone());
         let p = self.p;
         match ev {
             EventKind::TextDelta { text } => {

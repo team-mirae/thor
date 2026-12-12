@@ -38,6 +38,12 @@ export function Rail(props: {
         <div className="kv">
           <span>{t("rail.name")}</span>
           <span>{session?.endpoint ?? "–"}</span>
+          {session?.interface && (
+            <>
+              <span>{t("rail.lastRun")}</span>
+              <span>{t(`interface.${session.interface}`)}</span>
+            </>
+          )}
           {endpoint && (
             <>
               <span>{t("rail.protocol")}</span>

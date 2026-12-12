@@ -1,7 +1,8 @@
-//! Endpoint presets and edits to the operator config file.
+//! Endpoint presets and edits to the config file, `thor.toml`.
 //!
-//! On a single machine the user is the operator, so `thor endpoint add`
-//! writes the endpoint into the config file. Comments and layout are kept.
+//! thor is single-user: `thor endpoint add` writes the endpoint into the one
+//! config file that thor, thord and thor acp all read. Comments and layout
+//! are kept.
 
 use crate::config::{Config, Protocol};
 use std::path::{Path, PathBuf};
@@ -65,12 +66,10 @@ pub enum EditError {
     Invalid(crate::config::ConfigError),
 }
 
-/// File `thor endpoint add` writes when no config exists yet.
+/// The file `thor setup` and `thor endpoints …` write when no other is
+/// chosen: `$THOR_CONFIG`, else `~/.config/thor/thor.toml`.
 pub fn user_config_path() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("THOR_CONFIG") {
-        return Some(p.into());
-    }
-    crate::home_dir().map(|h| h.join(".config/thor/thord.toml"))
+    crate::config::thor_config_env().or_else(|| crate::config::user_config_dir().map(|d| d.join(crate::config::FILE_NAME)))
 }
 
 fn read_doc(path: &Path) -> Result<DocumentMut, EditError> {
@@ -206,7 +205,7 @@ mod tests {
     fn tmp() -> PathBuf {
         let d = std::env::temp_dir().join(format!("thor-setup-{}-{:x}", std::process::id(), rand()));
         std::fs::create_dir_all(&d).unwrap();
-        d.join("thord.toml")
+        d.join("thor.toml")
     }
 
     fn rand() -> u64 {

@@ -28,7 +28,10 @@ export function Composer({ sessionId, state }: { sessionId: string; state: Sessi
         setSending(false);
         setError(
           e instanceof ApiError && e.status === 409
-            ? t("composer.busy")
+            ? // Running in another interface: thord says which one and its pid.
+              / is running in /.test(e.message)
+              ? e.message
+              : t("composer.busy")
             : compact && e instanceof ApiError && e.status === 400
               ? t("composer.tooShort")
               : errorMessage(e),

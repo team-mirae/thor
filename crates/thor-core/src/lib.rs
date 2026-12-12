@@ -1,4 +1,4 @@
-//! Shared types for `thor` (CLI) and `thord` (daemon).
+//! Shared types for `thor` (CLI and ACP) and `thord` (daemon).
 
 pub mod agent;
 pub mod auth;
@@ -15,6 +15,7 @@ pub mod selftest;
 pub mod setup;
 pub mod skills;
 pub mod sse;
+pub mod store;
 pub mod subagent;
 pub mod term;
 #[cfg(test)]

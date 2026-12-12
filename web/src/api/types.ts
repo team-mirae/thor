@@ -45,15 +45,21 @@ export interface Usage {
   output_tokens: number;
 }
 
+/** Which interface last ran a session: thor in a terminal, this web UI, or an editor over ACP. */
+export type SessionInterface = "cli" | "web" | "acp";
+
 export interface Session {
   id: string;
   title: string;
   endpoint: string;
+  /** The model the session last used; empty if unknown. */
+  model?: string;
   cwd: string;
   state: SessionState;
   created_at: string;
   updated_at: string;
   usage: Usage;
+  interface?: SessionInterface;
 }
 
 export type Decision = "allow_once" | "allow_always" | "deny";

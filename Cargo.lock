@@ -1809,7 +1809,7 @@ dependencies = [
 
 [[package]]
 name = "thor"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -1824,7 +1824,7 @@ dependencies = [
 
 [[package]]
 name = "thor-core"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "bytes",
  "flate2",
@@ -1846,7 +1846,7 @@ dependencies = [
 
 [[package]]
 name = "thord"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "axum",

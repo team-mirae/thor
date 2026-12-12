@@ -132,6 +132,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let (cfg, cfg_path) = Config::load(args.config.as_deref())?;
     let sandbox = thor_core::sandbox::init(thor_core::sandbox::Sandbox::from_config(&cfg.sandbox)?);
+    thor_core::defense::init(cfg.defense.clone());
     let http = thor_core::http_client();
 
     if args.selftest {

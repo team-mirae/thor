@@ -72,6 +72,20 @@ pub enum EventKind {
     Error {
         message: String,
     },
+    /// A defense check's verdict.
+    Defense {
+        call_id: String,
+        /// `tool_call`, `prompt` or `output`.
+        check: String,
+        /// SAFE, UNSAFE, MALICIOUS or UNCHECKED.
+        level: String,
+        reasons: Vec<String>,
+        /// Typed-model answers: question id to probability of yes.
+        answers: std::collections::BTreeMap<String, f64>,
+        provider: String,
+        millis: u64,
+        input_tokens: u64,
+    },
     /// Older history was replaced by a summary (or dropped) to free context.
     Compacted {
         /// Input tokens of the last model call before compacting.

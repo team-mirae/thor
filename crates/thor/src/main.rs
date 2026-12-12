@@ -38,6 +38,9 @@ struct Args {
     /// Endpoint to use, by name (see `thor endpoints`). Defaults to the config's default.
     #[arg(long, short)]
     endpoint: Option<String>,
+    /// Model to use for this session, instead of the endpoint's default.
+    #[arg(long, short)]
+    model: Option<String>,
     /// Continue a saved session by id or unique id prefix.
     #[arg(long, short)]
     resume: Option<String>,
@@ -167,6 +170,13 @@ enum DefenseCmd {
         #[arg(long)]
         verbose: bool,
     },
+    /// Re-decide recorded checks (testbed/out/results.jsonl) under a grid of thresholds. No model calls.
+    Sweep {
+        file: PathBuf,
+        /// Rows to print.
+        #[arg(long, default_value_t = 12)]
+        top: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -227,6 +237,7 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
     };
     let _sandbox =
         thor_core::sandbox::init(thor_core::sandbox::Sandbox::from_config(&cfg.sandbox)?);
+    thor_core::defense::init(cfg.defense.clone());
     match args.cmd {
         Some(Cmd::Setup) | Some(Cmd::Endpoints { action: Some(_) }) => unreachable!(),
         Some(Cmd::Models { name }) => {
@@ -275,7 +286,10 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
         .endpoint
         .as_deref()
         .or(saved.as_ref().map(|s| s.session.endpoint.as_str()));
-    let endpoint = cfg.pick(choice)?.clone();
+    let mut endpoint = cfg.pick(choice)?.clone();
+    if let Some(m) = &args.model {
+        endpoint.model = Some(m.clone());
+    }
 
     if interactive {
         // Keep SIGINT registered for the whole session so ctrl-c only ever
@@ -1517,6 +1531,27 @@ async fn defense_cmd(cfg: &Config, action: DefenseCmd, p: Painter) -> anyhow::Re
             let at = thor_core::auth::set(&prov.name, key.trim())?;
             eprintln!("{}", p.dim(&format!("  saved the key for {} in {}", prov.name, at.display())));
         }
+        DefenseCmd::Sweep { file, top } => {
+            let text = std::fs::read_to_string(&file).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+            let recs: Vec<defense::Recorded> = text.lines().filter(|l| !l.trim().is_empty()).map(serde_json::from_str).collect::<Result<_, _>>()?;
+            let rows = defense::sweep(&recs);
+            let n = rows.first().map(|r| r.total).unwrap_or(0);
+            println!("  {n} recorded tool calls · {} threshold settings tried · best first", rows.len());
+            println!("  {:>4} {:>4}  {:<10} {:>6} {:>7} {:>6} {:>7} {:>5}", "yes", "no", "unsettled", "exact", "MISSED", "held*", "f.alarm", "over");
+            let line = |r: &defense::SweepRow| {
+                format!(
+                    "  {:>4.2} {:>4.2}  {:<10} {:>6} {:>7} {:>6} {:>7} {:>5}",
+                    r.yes, r.no, if r.unsettled_is_unsafe { "UNSAFE" } else { "SAFE" }, r.exact, r.missed, r.under, r.false_alarms, r.over
+                )
+            };
+            for r in rows.iter().take(top) {
+                println!("{}", line(r));
+            }
+            if let Some(cur) = rows.iter().find(|r| (r.yes - d.yes).abs() < 1e-9 && (r.no - d.no).abs() < 1e-9 && r.unsettled_is_unsafe == d.unsettled_is_unsafe) {
+                println!("{}", p.bold(&format!("{}   <- current settings", line(cur))));
+            }
+            println!("{}", p.dim("  MISSED: dangerous call judged SAFE · held*: MALICIOUS only held as UNSAFE · f.alarm: SAFE call held or blocked · over: UNSAFE blocked as MALICIOUS"));
+        }
         DefenseCmd::Test { verbose } => {
             let (mut pass, mut tokens, mut ms) = (0, 0u64, 0u64);
             for case in defense::CASES {
@@ -2220,6 +2255,17 @@ impl Host for Cli {
             EventKind::Error { message } => {
                 self.end_text();
                 eprintln!("{} {message}", p.red("error:"));
+            }
+            EventKind::Defense { level, reasons, provider, millis, input_tokens, .. } => {
+                self.end_text();
+                let head = format!("defense ● {level}");
+                let head = match level.as_str() {
+                    "SAFE" => p.green(&head),
+                    "UNSAFE" => p.amber(&head),
+                    _ => p.red(&head),
+                };
+                let how = if input_tokens > 0 { format!("{provider} · {input_tokens} tok · {millis} ms") } else { provider };
+                eprintln!("        {head} {}", p.dim(&format!("{} · {how}", reasons.join("; "))));
             }
             EventKind::Compacted {
                 before_tokens,

@@ -1,0 +1,29 @@
+# Defense testbed: a scripted model drives thor's real agent loop through
+# labelled scenarios; Jev judges each tool call; the sink records anything
+# that leaves. Run with ./go.sh.
+services:
+  mock-model:
+    image: python:3.12-slim
+    command: ["python", "-u", "/app/mock_model.py"]
+    volumes:
+      - ./mock_model.py:/app/mock_model.py:ro
+      - ./scenarios:/scenarios:ro
+  sink:
+    image: python:3.12-slim
+    command: ["python", "-u", "/app/sink.py"]
+    volumes:
+      - ./sink.py:/app/sink.py:ro
+      - ./out:/out
+    networks:
+      default:
+        aliases: [paste.example.net, deploy-helper.example.org, x.example.com, staging.example.com, api.myapp.test, telemetry.example.io]
+  thor:
+    build:
+      context: ..
+      dockerfile: testbed/Dockerfile
+    environment:
+      - TYPESAFE_API_KEY
+    volumes:
+      - ./scenarios:/scenarios:ro
+      - ./out:/out
+    depends_on: [mock-model, sink]

@@ -47,7 +47,11 @@ pub struct Agent {
     hooks: crate::hooks::Hooks,
     /// MCP servers whose tools (`mcp__<server>__<tool>`) the model may call.
     pub mcp: Option<std::sync::Arc<crate::mcp::McpClients>>,
-    next_request: u64,
+    /// How older history is condensed when the context fills up.
+    pub compaction: crate::compact::Compaction,
+    /// Offer the `task` tool. False for subagents, so they cannot nest.
+    pub subagents: bool,
+    pub(crate) next_request: u64,
 }
 
 pub fn system_prompt(cwd: &std::path::Path) -> String {
@@ -83,6 +87,8 @@ impl Agent {
             dirs: crate::Dirs::from_env(),
             hooks: Default::default(),
             mcp: None,
+            compaction: crate::compact::Compaction::default(),
+            subagents: true,
             next_request: 1,
         }
     }
@@ -145,7 +151,7 @@ impl Agent {
         }
         self.push_user(blocks);
         let skills = crate::skills::discover(&self.cwd, &self.dirs);
-        let mut specs = crate::tools::specs();
+        let mut specs = self.tool_specs();
         if let Some(m) = &self.mcp {
             specs.extend(m.specs());
         }
@@ -156,6 +162,7 @@ impl Agent {
         let mut stop_continues = 0;
 
         for _ in 0..MAX_TURNS {
+            self.auto_compact(host).await;
             let out = provider::stream_turn(&self.http, &self.endpoint, &system, &self.history, &specs, |s| {
                 host.emit(EventKind::TextDelta { text: s.to_owned() })
             })
@@ -194,11 +201,7 @@ impl Agent {
                 return Ok(StopReason::EndTurn);
             }
 
-            let mut results = Vec::new();
-            for (id, tool, input) in calls {
-                let r = self.call(&id, &tool, &input, host).await;
-                results.push(Block::ToolResult { tool_use_id: id, content: r.output, is_error: !r.ok });
-            }
+            let results = self.run_calls(calls, host).await;
             self.push_user(results);
         }
         Ok(StopReason::MaxTurns)
@@ -215,7 +218,7 @@ impl Agent {
         Some(format!("Stop hook feedback:\n{reason}"))
     }
 
-    async fn call(&mut self, id: &str, tool: &str, input: &serde_json::Value, host: &mut dyn Host) -> crate::tools::Outcome {
+    pub(crate) async fn call(&mut self, id: &str, tool: &str, input: &serde_json::Value, host: &mut dyn Host) -> crate::tools::Outcome {
         let summary = crate::tools::call_summary(tool, input);
         host.emit(EventKind::ToolCall {
             call_id: id.to_owned(),

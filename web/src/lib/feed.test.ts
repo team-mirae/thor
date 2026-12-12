@@ -157,3 +157,54 @@ describe("expired permission requests", () => {
     expect(openPermission(s)).toBeUndefined();
   });
 });
+
+describe("compaction and subagents", () => {
+  let seq = 0;
+  const ev = (o: object) => ({ seq: ++seq, at: "2026-12-12T02:54:00Z", ...o }) as SessionEvent;
+
+  it("a compacted event adds a divider row and resets input tokens", () => {
+    seq = 0;
+    const s = buildFeed(
+      [
+        ev({ type: "usage", input_tokens: 9000, output_tokens: 40 }),
+        ev({ type: "compacted", before_tokens: 9000, after_messages: 5, strategy: "summary" }),
+      ],
+      { ...session, usage: { input_tokens: 9000, output_tokens: 40 } },
+    );
+    expect(s.items).toEqual([
+      { kind: "compacted", key: "e2", beforeTokens: 9000, afterMessages: 5, strategy: "summary" },
+    ]);
+    expect(s.session?.usage).toEqual({ input_tokens: 0, output_tokens: 40 });
+    expect(s.lastSeq).toBe(2);
+  });
+
+  it("subagent events nest under their task row", () => {
+    seq = 0;
+    const s = buildFeed(
+      [
+        ev({ type: "tool_call", call_id: "t1", tool: "task", summary: "find uses", input: {} }),
+        ev({ type: "tool_call", call_id: "t2", tool: "task", summary: "run tests", input: {} }),
+        ev({ type: "subagent", call_id: "t1", event: { type: "tool_call", call_id: "c1", tool: "grep", summary: "foo" } }),
+        ev({ type: "subagent", call_id: "t2", event: { type: "tool_call", call_id: "c1", tool: "bash", summary: "cargo test" } }),
+        ev({ type: "subagent", call_id: "t2", event: { type: "tool_result", call_id: "c1", ok: false, summary: "exit 101" } }),
+        ev({ type: "subagent", call_id: "t1", event: { type: "brand_new_kind" } }),
+        ev({ type: "subagent", call_id: "nope", event: { type: "error", message: "lost" } }),
+        ev({ type: "tool_result", call_id: "t1", ok: true, summary: "1 tool call", output: "report" }),
+      ],
+      null,
+    );
+    expect(s.lastSeq).toBe(8);
+    const tools = s.items.find((i) => i.kind === "tools");
+    expect(tools && tools.kind === "tools" ? tools.rows : []).toMatchObject([
+      {
+        callId: "t1",
+        result: { ok: true, summary: "1 tool call" },
+        sub: [{ key: "e3", callId: "c1", tool: "grep", summary: "foo" }],
+      },
+      {
+        callId: "t2",
+        sub: [{ key: "e4", tool: "bash", result: { ok: false, summary: "exit 101" } }],
+      },
+    ]);
+  });
+});

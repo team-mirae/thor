@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use thor_core::agent::{Agent, Ask, Host};
+use thor_core::compact::Compaction;
 use thor_core::config::{Config, Endpoint};
 use thor_core::events::{Decision, EventKind, StopReason};
 use thor_core::mcp::{self, McpClients, ServerConfig, ServerEntry};
@@ -51,7 +52,7 @@ pub async fn serve(cfg: Config, endpoint: Option<String>) -> anyhow::Result<()> 
     eprintln!("thor acp: endpoint {} (model {})", ep.name, ep.model());
     let operator = cfg.mcp_servers.clone();
     let mcp_config: McpConfig = Arc::new(move |cwd| mcp::load(&operator, Some(cwd), &mcp::Trust::load_user()));
-    serve_io(tokio::io::stdin(), tokio::io::stdout(), thor_core::http_client(), ep, rules, mcp_config).await
+    serve_io(tokio::io::stdin(), tokio::io::stdout(), thor_core::http_client(), ep, rules, mcp_config, cfg.compaction).await
 }
 
 /// Speak ACP over any reader/writer pair. Returns when `reader` reaches EOF;
@@ -63,6 +64,7 @@ pub async fn serve_io<R, W>(
     endpoint: Endpoint,
     rules: Rules,
     mcp_config: McpConfig,
+    compaction: Compaction,
 ) -> anyhow::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -76,6 +78,7 @@ where
         endpoint,
         rules,
         mcp_config,
+        compaction,
         pending: Mutex::default(),
         next_id: AtomicU64::new(0),
         sessions: Mutex::default(),
@@ -287,6 +290,11 @@ fn tool_call_started(call_id: &str, tool: &str, summary: &str, input: &Value, cw
     })
 }
 
+/// The note shown in the agent's message stream when the history was compacted.
+fn compacted_note(before_tokens: u64, after_messages: usize, strategy: &str) -> String {
+    format!("\n\n[context compacted ({strategy}): {before_tokens} tokens → {after_messages} messages]\n\n")
+}
+
 fn tool_call_finished(call_id: &str, ok: bool, output: &str) -> Value {
     json!({
         "sessionUpdate": "tool_call_update",
@@ -332,6 +340,7 @@ struct Server {
     endpoint: Endpoint,
     rules: Rules,
     mcp_config: McpConfig,
+    compaction: Compaction,
     /// Our requests to the client awaiting a reply, by JSON-RPC id.
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, Value>>>>,
     next_id: AtomicU64,
@@ -448,6 +457,7 @@ impl Server {
         let mut agent = Agent::new(self.http.clone(), self.endpoint.clone(), cwd, self.rules.clone());
         agent.session_id = id.clone();
         agent.mcp = mcp;
+        agent.compaction = self.compaction;
         let session = Session { agent: Arc::new(tokio::sync::Mutex::new(agent)), cancel: Mutex::new(None) };
         lock(&self.sessions).insert(id.clone(), Arc::new(session));
         json!({"sessionId": id})
@@ -578,11 +588,13 @@ struct AcpHost {
     open: Vec<String>,
     /// Tool call id for each permission request id.
     asks: HashMap<String, String>,
+    /// Description of each `task` call, by call id.
+    tasks: HashMap<String, String>,
 }
 
 impl AcpHost {
     fn new(server: Arc<Server>, session_id: String, cwd: PathBuf) -> Self {
-        Self { server, session_id, cwd, open: Vec::new(), asks: HashMap::new() }
+        Self { server, session_id, cwd, open: Vec::new(), asks: HashMap::new(), tasks: HashMap::new() }
     }
 
     fn fail_open_calls(&mut self, why: &str) {
@@ -597,6 +609,9 @@ impl Host for AcpHost {
         let update = match ev {
             EventKind::TextDelta { text } => text_chunk(&text),
             EventKind::ToolCall { call_id, tool, summary, input } => {
+                if tool == thor_core::subagent::TOOL {
+                    self.tasks.insert(call_id.clone(), summary.clone());
+                }
                 self.open.push(call_id.clone());
                 tool_call_started(&call_id, &tool, &summary, &input, &self.cwd)
             }
@@ -612,6 +627,29 @@ impl Host for AcpHost {
                 eprintln!("thor acp: {}: {message}", self.session_id);
                 return;
             }
+            EventKind::Compacted { before_tokens, after_messages, strategy } => {
+                text_chunk(&compacted_note(before_tokens, after_messages, &strategy))
+            }
+            // A subagent's tool calls appear as tool calls of their own, with
+            // ids `<task call>/<child call>` (the id its permission asks use).
+            EventKind::Subagent { call_id: task, event } => match *event {
+                EventKind::ToolCall { call_id, tool, summary, input } => {
+                    let id = format!("{task}/{call_id}");
+                    let label = self.tasks.get(&task).map(String::as_str).unwrap_or(thor_core::subagent::TOOL);
+                    self.open.push(id.clone());
+                    tool_call_started(&id, &tool, &format!("[{label}] {summary}"), &input, &self.cwd)
+                }
+                EventKind::ToolResult { call_id, ok, output, .. } => {
+                    let id = format!("{task}/{call_id}");
+                    self.open.retain(|c| *c != id);
+                    tool_call_finished(&id, ok, &output)
+                }
+                EventKind::Error { message } => {
+                    eprintln!("thor acp: {}: subagent {task}: {message}", self.session_id);
+                    return;
+                }
+                _ => return,
+            },
             _ => return,
         };
         self.server.notify_update(&self.session_id, update);
@@ -721,6 +759,7 @@ mod tests {
                    "content":[{"type":"content","content":{"type":"text","text":"boom"}}]})
         );
         assert_eq!(text_chunk("hi"), json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}));
+        assert_eq!(compacted_note(1200, 4, "summary"), "\n\n[context compacted (summary): 1200 tokens → 4 messages]\n\n");
     }
 
     #[test]
@@ -846,7 +885,7 @@ mod tests {
             let (sr, sw) = tokio::io::split(theirs);
             // No configured MCP servers: tests must not start the developer's own.
             let none: McpConfig = Arc::new(|_: &Path| mcp::Loaded::default());
-            let server = tokio::spawn(serve_io(sr, sw, thor_core::http_client(), ep, rules, none));
+            let server = tokio::spawn(serve_io(sr, sw, thor_core::http_client(), ep, rules, none, Compaction::default()));
             let (cr, cw) = tokio::io::split(ours);
             Self { lines: BufReader::new(cr).lines(), w: cw, server }
         }

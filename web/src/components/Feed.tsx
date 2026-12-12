@@ -1,30 +1,56 @@
 import { useLayoutEffect, useRef } from "react";
 import type { Decision } from "../api/types";
-import type { FeedItem, ToolRow } from "../lib/feed";
+import type { FeedItem, SubRow, ToolRow } from "../lib/feed";
+import { formatNumber } from "../lib/format";
 import { useT } from "../lib/settings";
 import { Markdown } from "./Markdown";
 import { PermissionCard } from "./PermissionCard";
 import { InlineError } from "./Status";
+
+function ResultCell({ result }: { result?: { ok: boolean; summary: string } }) {
+  const t = useT();
+  return (
+    <span>
+      {!result ? (
+        <span className="k">{t("sessions.running")}</span>
+      ) : result.ok ? (
+        result.summary
+      ) : (
+        <>
+          <span className="tag">{t("sessions.toolFailed").toUpperCase()}</span> {result.summary}
+        </>
+      )}
+    </span>
+  );
+}
+
+/** A subagent's tool calls, indented under its `task` row. */
+function SubRows({ rows, label }: { rows: SubRow[]; label: string }) {
+  return (
+    <ul className="tool sub" aria-label={label}>
+      {rows.map((r) => (
+        <li key={r.key}>
+          <span>{r.tool}</span>
+          <b>{r.summary}</b>
+          <ResultCell result={r.result} />
+        </li>
+      ))}
+    </ul>
+  );
+}
 
 function ToolRows({ rows }: { rows: ToolRow[] }) {
   const t = useT();
   return (
     <ul className="tool">
       {rows.map((r) => (
-        <li key={r.callId}>
+        <li key={r.callId} className={r.sub ? "has-sub" : undefined}>
           <span>{r.tool}</span>
           <b>{r.summary}</b>
-          <span>
-            {!r.result ? (
-              <span className="k">{t("sessions.running")}</span>
-            ) : r.result.ok ? (
-              r.result.summary
-            ) : (
-              <>
-                <span className="tag">{t("sessions.toolFailed").toUpperCase()}</span> {r.result.summary}
-              </>
-            )}
-          </span>
+          <ResultCell result={r.result} />
+          {r.sub && r.sub.length > 0 && (
+            <SubRows rows={r.sub} label={t("sessions.subagentLabel", { task: r.summary })} />
+          )}
         </li>
       ))}
     </ul>
@@ -107,6 +133,18 @@ export function Feed(props: {
             );
           case "error":
             return <InlineError key={it.key} message={it.message} />;
+          case "compacted":
+            return (
+              <p key={it.key} className="k divider" role="separator">
+                <span>
+                  {t("sessions.compacted", {
+                    tokens: formatNumber(it.beforeTokens),
+                    messages: it.afterMessages,
+                    strategy: it.strategy,
+                  })}
+                </span>
+              </p>
+            );
         }
       })}
     </div>

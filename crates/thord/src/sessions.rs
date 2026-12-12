@@ -120,6 +120,8 @@ impl Session {
                     m.usage = UsageJson { input_tokens: *input_tokens, output_tokens: *output_tokens }
                 }
                 EventKind::EndpointChanged { endpoint } => m.endpoint = endpoint.clone(),
+                // The agent no longer holds that much context.
+                EventKind::Compacted { .. } => m.usage.input_tokens = 0,
                 _ => {}
             }
             m.updated_at = thor_core::now_rfc3339();

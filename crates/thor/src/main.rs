@@ -206,6 +206,7 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
     }
 
     let mut agent = Agent::new(thor_core::http_client(), endpoint, cwd, rules);
+    agent.compaction = cfg.compaction;
     let id = match saved {
         Some(s) => {
             agent.history = s.history;
@@ -235,6 +236,19 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
                 None => break,
             },
         };
+        if text.trim() == "/compact" {
+            let outcome = tokio::select! {
+                r = agent.compact(&mut host) => Some(r),
+                _ = tokio::signal::ctrl_c() => None,
+            };
+            match outcome {
+                Some(Ok(true)) => store::save(&id, &agent)?,
+                Some(Ok(false)) => eprintln!("{}", p.dim("  nothing to compact yet")),
+                Some(Err(e)) => eprintln!("{} {e}", p.red("error:")),
+                None => eprintln!("{}", p.dim("  stopped")),
+            }
+            continue;
+        }
         if let Some(cmd) = text.trim().strip_prefix('/') {
             let mut words = cmd.split_whitespace();
             match (words.next().unwrap_or(""), words.next()) {
@@ -464,7 +478,7 @@ fn slash(cmd: &str, agent: &mut Agent, cfg: &Config, p: Painter, host: &Cli) -> 
         }
         _ => eprintln!(
             "{}",
-            p.dim("  /providers [NAME] · /models [ID] · /auth · /setup · /clear · /quit")
+            p.dim("  /providers [NAME] · /models [ID] · /auth · /setup · /compact · /clear · /quit")
         ),
     }
     false
@@ -735,6 +749,8 @@ struct Cli {
     waiting: bool,
     /// Model text is mid-line on stdout.
     text_open: bool,
+    /// Description of each running `task` call, by call id.
+    tasks: std::collections::HashMap<String, String>,
 }
 
 impl Cli {
@@ -752,7 +768,7 @@ impl Cli {
                 }
             });
         }
-        Self { p, interactive, lines, want, waiting: false, text_open: false }
+        Self { p, interactive, lines, want, waiting: false, text_open: false, tasks: Default::default() }
     }
 
     async fn next_line(&mut self) -> Option<String> {
@@ -814,8 +830,11 @@ impl Host for Cli {
                 let _ = std::io::stdout().flush();
                 self.text_open = !text.ends_with('\n');
             }
-            EventKind::ToolCall { tool, summary, .. } => {
+            EventKind::ToolCall { call_id, tool, summary, .. } => {
                 self.end_text();
+                if tool == thor_core::subagent::TOOL {
+                    self.tasks.insert(call_id, summary.clone());
+                }
                 eprintln!("  {} {}", p.red(&format!("{tool:<5}")), one_line(&summary));
             }
             EventKind::ToolResult { ok, summary, .. } => {
@@ -833,6 +852,17 @@ impl Host for Cli {
             EventKind::Error { message } => {
                 self.end_text();
                 eprintln!("{} {message}", p.red("error:"));
+            }
+            EventKind::Compacted { before_tokens, after_messages, strategy } => {
+                self.end_text();
+                eprintln!("{}", p.dim(&compacted_line(before_tokens, after_messages, &strategy)));
+            }
+            EventKind::Subagent { call_id, event } => {
+                self.end_text();
+                let label = self.tasks.get(&call_id).map(String::as_str).unwrap_or("task");
+                if let Some((line, ok)) = subagent_line(label, &event) {
+                    eprintln!("{}", if ok { p.dim(&line) } else { p.red(&line) });
+                }
             }
             _ => {}
         }
@@ -900,6 +930,25 @@ fn auth_cmd(cfg: &Config, action: Option<AuthCmd>, p: Painter) -> anyhow::Result
     Ok(())
 }
 
+/// The dim line shown when the history was compacted.
+fn compacted_line(before_tokens: u64, after_messages: usize, strategy: &str) -> String {
+    format!("  ── context compacted ({strategy}) · {} tokens → {after_messages} messages", group(before_tokens))
+}
+
+/// One compact line for a subagent's activity, and whether it went well.
+fn subagent_line(label: &str, ev: &EventKind) -> Option<(String, bool)> {
+    let label = one_line(label);
+    match ev {
+        EventKind::ToolCall { tool, summary, .. } => Some((format!("    ┆ {label} · {tool} {}", one_line(summary)), true)),
+        EventKind::ToolResult { ok: false, summary, .. } => {
+            Some((format!("    ┆ {label} · failed: {}", one_line(summary)), false))
+        }
+        EventKind::Error { message } => Some((format!("    ┆ {label} · error: {}", one_line(message)), false)),
+        EventKind::Compacted { .. } => Some((format!("    ┆ {label} · context compacted"), true)),
+        _ => None,
+    }
+}
+
 fn parse_answer(line: &str) -> Option<Decision> {
     match line.trim() {
         "a" | "y" | "yes" => Some(Decision::AllowOnce),
@@ -939,6 +988,17 @@ mod tests {
     fn one_line_cuts() {
         assert_eq!(one_line("a\nb"), "a…");
         assert_eq!(one_line("abc"), "abc");
+    }
+
+    #[test]
+    fn compaction_and_subagent_lines() {
+        assert_eq!(compacted_line(102_400, 5, "summary"), "  ── context compacted (summary) · 102,400 tokens → 5 messages");
+        let call = EventKind::ToolCall { call_id: "c1".into(), tool: "bash".into(), summary: "cargo test".into(), input: serde_json::json!({}) };
+        assert_eq!(subagent_line("find uses", &call), Some(("    ┆ find uses · bash cargo test".into(), true)));
+        let ok = EventKind::ToolResult { call_id: "c1".into(), ok: true, summary: "ok".into(), output: String::new() };
+        assert_eq!(subagent_line("x", &ok), None);
+        let bad = EventKind::ToolResult { call_id: "c1".into(), ok: false, summary: "exit 1".into(), output: String::new() };
+        assert_eq!(subagent_line("x", &bad), Some(("    ┆ x · failed: exit 1".into(), false)));
     }
 
     #[test]

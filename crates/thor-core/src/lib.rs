@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod auth;
+pub mod compact;
 pub mod config;
 pub mod events;
 pub mod hooks;
@@ -14,7 +15,10 @@ pub mod selftest;
 pub mod setup;
 pub mod skills;
 pub mod sse;
+pub mod subagent;
 pub mod term;
+#[cfg(test)]
+pub(crate) mod testutil;
 pub mod tools;
 
 pub use reqwest;

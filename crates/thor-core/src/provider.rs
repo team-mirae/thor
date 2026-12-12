@@ -146,9 +146,10 @@ pub fn parse_models(text: &str) -> Vec<String> {
 
 const MAX_TOKENS: u32 = 16_000;
 
-/// Request body for one model call.
+/// Request body for one model call. `tools` is left out when empty (OpenAI
+/// rejects an empty array), e.g. for the compaction summary call.
 pub fn request_body(ep: &Endpoint, system: &str, history: &[Message], tools: &[ToolSpec]) -> Value {
-    match ep.protocol {
+    let mut body = match ep.protocol {
         Protocol::Anthropic => json!({
             "model": ep.model(),
             "max_tokens": MAX_TOKENS,
@@ -176,7 +177,11 @@ pub fn request_body(ep: &Endpoint, system: &str, history: &[Message], tools: &[T
                 "messages": msgs,
             })
         }
+    };
+    if tools.is_empty() {
+        body.as_object_mut().expect("body is an object").remove("tools");
     }
+    body
 }
 
 fn anthropic_message(m: &Message) -> Value {
@@ -543,5 +548,15 @@ mod tests {
         assert_eq!(m.len(), 4);
         assert_eq!(m[2]["tool_calls"][0]["function"]["arguments"], "{\"command\":\"ls\"}");
         assert_eq!(m[3], json!({"role":"tool","tool_call_id":"c1","content":"a"}));
+    }
+
+    #[test]
+    fn empty_tools_are_left_out() {
+        for p in [Protocol::Openai, Protocol::Anthropic] {
+            let e = ep(p, "http://x/v1");
+            assert!(request_body(&e, "s", &[Message::user_text("hi")], &[]).get("tools").is_none());
+            let spec = ToolSpec { name: "t", description: "d", schema: json!({"type":"object"}) };
+            assert_eq!(request_body(&e, "s", &[], &[spec])["tools"].as_array().unwrap().len(), 1);
+        }
     }
 }

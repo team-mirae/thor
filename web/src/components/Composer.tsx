@@ -17,14 +17,22 @@ export function Composer({ sessionId, state }: { sessionId: string; state: Sessi
     if (!body || sending) return;
     setSending(true);
     setError(null);
-    api.sendMessage(sessionId, body).then(
+    // `/compact` compacts the history instead of being sent to the model.
+    const compact = body === "/compact";
+    (compact ? api.compact(sessionId) : api.sendMessage(sessionId, body)).then(
       () => {
         setSending(false);
         setText("");
       },
       (e) => {
         setSending(false);
-        setError(e instanceof ApiError && e.status === 409 ? t("composer.busy") : errorMessage(e));
+        setError(
+          e instanceof ApiError && e.status === 409
+            ? t("composer.busy")
+            : compact && e instanceof ApiError && e.status === 400
+              ? t("composer.tooShort")
+              : errorMessage(e),
+        );
       },
     );
   };

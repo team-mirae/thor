@@ -8,6 +8,10 @@ license.workspace = true
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 futures = "0.3.34"
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 thor-core = { path = "../thor-core" }
-tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "io-std", "io-util"] }
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "io-std", "io-util", "signal", "sync"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.2", features = ["net", "macros", "rt-multi-thread"] }

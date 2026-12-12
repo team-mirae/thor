@@ -96,7 +96,11 @@ pub fn specs() -> Vec<ToolSpec> {
 
 /// One-line description of a call, shown in tool rows.
 pub fn call_summary(tool: &str, input: &Value) -> String {
-    let s = crate::permissions::subject(tool, input);
+    let s = if tool.starts_with(crate::mcp::PREFIX) {
+        crate::mcp::args_summary(input)
+    } else {
+        crate::permissions::subject(tool, input)
+    };
     if s.is_empty() {
         tool.to_owned()
     } else {

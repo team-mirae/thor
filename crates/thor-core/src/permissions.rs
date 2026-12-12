@@ -6,6 +6,11 @@
 //! action = "allow"
 //! pattern = "bash(cargo *)"
 //! ```
+//!
+//! MCP tools (`mcp__<server>__<tool>`) are matched on their full name: a
+//! rule names the tool itself (`mcp__github__get_issue`), or uses the tool
+//! `mcp` with a glob over full names (`mcp(mcp__github__*)`). No default
+//! rule covers them, so they are asked about.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -132,7 +137,8 @@ impl Rules {
     /// unless the matching rule is `bash(*)`.
     pub fn check(&self, tool: &str, subject: &str) -> (Action, Option<&str>) {
         for (r, c) in self.rules.iter().zip(&self.compiled).rev() {
-            if c.tool == tool && c.glob.is_match(subject) {
+            let mcp = c.tool == "mcp" && tool.starts_with(crate::mcp::PREFIX);
+            if (c.tool == tool || mcp) && c.glob.is_match(subject) {
                 if tool == "bash" && r.action == Action::Allow && c.glob.glob().glob() != "*" && is_compound(subject) {
                     return (Action::Ask, Some(&r.pattern));
                 }
@@ -150,6 +156,9 @@ pub fn is_compound(cmd: &str) -> bool {
 
 /// The string a rule glob is matched against for each tool.
 pub fn subject(tool: &str, input: &Value) -> String {
+    if tool.starts_with(crate::mcp::PREFIX) {
+        return tool.to_owned();
+    }
     let key = match tool {
         "bash" => "command",
         "read" | "write" | "edit" => "path",
@@ -167,6 +176,7 @@ pub fn always_pattern(tool: &str, subject: &str) -> String {
             Some(w) if !w.contains(['*', '?', '[', '{']) => format!("bash({w} *)"),
             _ => "bash(*)".into(),
         },
+        _ if tool.starts_with(crate::mcp::PREFIX) => format!("{tool}(*)"),
         _ if subject.is_empty() || subject.contains(['*', '?', '[', '{', ')']) => format!("{tool}(*)"),
         _ => format!("{tool}({subject})"),
     }
@@ -213,6 +223,22 @@ pattern = "bash(cargo publish*)"
     fn rejects_bad_patterns() {
         assert!(Rules::new(vec![Rule { action: Action::Allow, pattern: "bash(".into() }], None).is_err());
         assert!(Rules::from_toml("[[rule]]\naction='maybe'\npattern='x'", None).is_err());
+    }
+
+    #[test]
+    fn mcp_tools_match_on_full_name_and_default_to_ask() {
+        let defaults = Rules::new(default_rules(), None).unwrap();
+        let t = "mcp__github__get_issue";
+        let s = subject(t, &serde_json::json!({"path": "x"}));
+        assert_eq!(s, t);
+        assert_eq!(defaults.check(t, &s), (Action::Ask, None));
+        let r = Rules::new(vec![Rule { action: Action::Allow, pattern: "mcp(mcp__github__*)".into() }], None).unwrap();
+        assert_eq!(r.check(t, &s).0, Action::Allow);
+        assert_eq!(r.check("mcp__fs__write", "mcp__fs__write").0, Action::Ask);
+        assert_eq!(always_pattern(t, &s), "mcp__github__get_issue(*)");
+        let r = Rules::new(vec![Rule { action: Action::Deny, pattern: always_pattern(t, &s) }], None).unwrap();
+        assert_eq!(r.check(t, &s).0, Action::Deny);
+        assert_eq!(r.check("mcp__github__other", "mcp__github__other").0, Action::Ask);
     }
 
     #[test]

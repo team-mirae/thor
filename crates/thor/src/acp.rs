@@ -9,16 +9,23 @@
 //! The agent sends `session/update` notifications and asks the client
 //! `session/request_permission`. Sessions run concurrently: each prompt runs
 //! in its own task, and client responses are routed back by id.
+//!
+//! MCP: each session starts its own servers: those in `session/new`
+//! `mcpServers` (stdio, and `http` as advertised) plus the configured ones
+//! (operator, `~/.config/thor/mcp.json`, and a trusted `<cwd>/.mcp.json`;
+//! an untrusted project file is skipped, as there is no terminal to ask on).
+//! The `session/new` reply waits until they have started or failed.
 
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use thor_core::agent::{Agent, Ask, Host};
 use thor_core::config::{Config, Endpoint};
 use thor_core::events::{Decision, EventKind, StopReason};
+use thor_core::mcp::{self, McpClients, ServerConfig, ServerEntry};
 use thor_core::permissions::Rules;
 use thor_core::reqwest;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -34,12 +41,17 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 const INTERNAL_ERROR: i64 = -32603;
 
+/// The configured MCP servers for a session in a working directory.
+pub type McpConfig = Arc<dyn Fn(&Path) -> mcp::Loaded + Send + Sync>;
+
 /// Speak ACP on stdin/stdout until the client closes stdin.
 pub async fn serve(cfg: Config, endpoint: Option<String>) -> anyhow::Result<()> {
     let ep = cfg.pick(endpoint.as_deref())?.clone();
     let rules = Rules::load_user()?;
     eprintln!("thor acp: endpoint {} (model {})", ep.name, ep.model());
-    serve_io(tokio::io::stdin(), tokio::io::stdout(), thor_core::http_client(), ep, rules).await
+    let operator = cfg.mcp_servers.clone();
+    let mcp_config: McpConfig = Arc::new(move |cwd| mcp::load(&operator, Some(cwd), &mcp::Trust::load_user()));
+    serve_io(tokio::io::stdin(), tokio::io::stdout(), thor_core::http_client(), ep, rules, mcp_config).await
 }
 
 /// Speak ACP over any reader/writer pair. Returns when `reader` reaches EOF;
@@ -50,6 +62,7 @@ pub async fn serve_io<R, W>(
     http: reqwest::Client,
     endpoint: Endpoint,
     rules: Rules,
+    mcp_config: McpConfig,
 ) -> anyhow::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -62,6 +75,7 @@ where
         http,
         endpoint,
         rules,
+        mcp_config,
         pending: Mutex::default(),
         next_id: AtomicU64::new(0),
         sessions: Mutex::default(),
@@ -166,7 +180,7 @@ fn initialize_result() -> Value {
         "agentCapabilities": {
             "loadSession": false,
             "promptCapabilities": {"image": false, "audio": false, "embeddedContext": false},
-            "mcpCapabilities": {"http": false, "sse": false},
+            "mcpCapabilities": {"http": true, "sse": false},
         },
         "agentInfo": {"name": "thor", "title": "thor", "version": env!("CARGO_PKG_VERSION")},
         "authMethods": [],
@@ -189,6 +203,45 @@ fn prompt_text(prompt: &Value) -> Result<String, RpcError> {
         return Err(RpcError::invalid_params("prompt has no text"));
     }
     Ok(text)
+}
+
+/// ACP `mcpServers` entries: stdio `{name, command, args, env: [{name, value}]}`
+/// and `{type: "http", name, url, headers: [{name, value}]}`. Others are skipped.
+fn acp_mcp_servers(v: &Value) -> Vec<ServerEntry> {
+    let pairs = |v: &Value| -> BTreeMap<String, String> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| Some((p["name"].as_str()?.to_owned(), p["value"].as_str()?.to_owned())))
+            .collect()
+    };
+    let mut out = Vec::new();
+    for s in v.as_array().into_iter().flatten() {
+        let Some(name) = s["name"].as_str().filter(|n| !n.is_empty()) else {
+            eprintln!("thor acp: mcp: skipping a server without a name");
+            continue;
+        };
+        let config = match s["type"].as_str() {
+            None | Some("stdio") => ServerConfig {
+                command: s["command"].as_str().map(str::to_owned),
+                args: s["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(str::to_owned)).collect(),
+                env: pairs(&s["env"]),
+                ..Default::default()
+            },
+            Some("http") => ServerConfig {
+                kind: Some("http".into()),
+                url: s["url"].as_str().map(str::to_owned),
+                headers: pairs(&s["headers"]),
+                ..Default::default()
+            },
+            Some(other) => {
+                eprintln!("thor acp: mcp {name}: transport `{other}` is not supported; skipped");
+                continue;
+            }
+        };
+        out.push(ServerEntry { name: name.to_owned(), source: mcp::Source::Client, config });
+    }
+    out
 }
 
 fn stop_reason(s: StopReason) -> &'static str {
@@ -278,6 +331,7 @@ struct Server {
     http: reqwest::Client,
     endpoint: Endpoint,
     rules: Rules,
+    mcp_config: McpConfig,
     /// Our requests to the client awaiting a reply, by JSON-RPC id.
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, Value>>>>,
     next_id: AtomicU64,
@@ -335,7 +389,30 @@ impl Server {
                 Ok(initialize_result())
             }
             "authenticate" => Ok(json!({})),
-            "session/new" => self.new_session(params),
+            "session/new" => match self.prepare_session(params) {
+                Ok((cwd, servers)) if servers.is_empty() => Ok(self.add_session(cwd, None)),
+                Ok((cwd, servers)) => {
+                    // Starting servers can take a while; reply from a task.
+                    let server = self.clone();
+                    turns.spawn(async move {
+                        let opts = mcp::StartOptions::new(server.http.clone(), Some(cwd.clone()));
+                        let clients = McpClients::start(servers, &opts).await;
+                        for s in clients.status() {
+                            match &s.error {
+                                None => eprintln!("thor acp: mcp {} · {} tools", s.name, s.tools.len()),
+                                Some(e) => eprintln!("thor acp: mcp {} · error: {e}", s.name),
+                            }
+                        }
+                        for w in &clients.warnings {
+                            eprintln!("thor acp: mcp: {w}");
+                        }
+                        let result = server.add_session(cwd, Some(Arc::new(clients)));
+                        server.send(response(id, Ok(result)));
+                    });
+                    return;
+                }
+                Err(e) => Err(e),
+            },
             "session/prompt" => match self.start_prompt(id.clone(), params, turns) {
                 Ok(()) => return, // the turn task replies
                 Err(e) => Err(e),
@@ -345,7 +422,8 @@ impl Server {
         self.send(response(id, result));
     }
 
-    fn new_session(&self, params: &Value) -> Result<Value, RpcError> {
+    /// Check `session/new` and gather the MCP servers it should start.
+    fn prepare_session(&self, params: &Value) -> Result<(PathBuf, Vec<ServerEntry>), RpcError> {
         let cwd = params["cwd"].as_str().ok_or_else(|| RpcError::invalid_params("cwd is required"))?;
         let cwd = PathBuf::from(cwd);
         if !cwd.is_absolute() {
@@ -354,14 +432,24 @@ impl Server {
         if !cwd.is_dir() {
             return Err(RpcError::invalid_params(format!("cwd is not a directory: {}", cwd.display())));
         }
-        if params["mcpServers"].as_array().is_some_and(|a| !a.is_empty()) {
-            eprintln!("thor acp: MCP servers are not supported; ignoring them");
+        let mut loaded = (self.mcp_config)(&cwd);
+        for p in &loaded.problems {
+            eprintln!("thor acp: mcp: {p}");
         }
+        if let Some(u) = &loaded.untrusted {
+            eprintln!("thor acp: mcp: {} is not trusted; skipped (run `thor mcp trust` there)", u.path.display());
+        }
+        loaded.add(acp_mcp_servers(&params["mcpServers"]));
+        Ok((cwd, loaded.entries))
+    }
+
+    fn add_session(&self, cwd: PathBuf, mcp: Option<Arc<McpClients>>) -> Value {
         let id = format!("sess_{}", self.next_session.fetch_add(1, Ordering::Relaxed));
-        let agent = Agent::new(self.http.clone(), self.endpoint.clone(), cwd, self.rules.clone());
+        let mut agent = Agent::new(self.http.clone(), self.endpoint.clone(), cwd, self.rules.clone());
+        agent.mcp = mcp;
         let session = Session { agent: Arc::new(tokio::sync::Mutex::new(agent)), cancel: Mutex::new(None) };
         lock(&self.sessions).insert(id.clone(), Arc::new(session));
-        Ok(json!({"sessionId": id}))
+        json!({"sessionId": id})
     }
 
     fn session(&self, params: &Value) -> Result<(String, Arc<Session>), RpcError> {
@@ -666,9 +754,9 @@ mod tests {
 
     const KEY_ENV: &str = "THOR_ACP_TEST_KEY";
 
-    /// A fake OpenAI-compatible endpoint. The first request gets a `bash`
-    /// tool call for `echo hi`; later ones get the text "done".
-    async fn fake_openai() -> (String, Arc<AtomicUsize>) {
+    /// A fake OpenAI-compatible endpoint. The first request gets a call to
+    /// `tool` with `args`; later ones get the text "done".
+    async fn fake_openai_calling(tool: &'static str, args: Value) -> (String, Arc<AtomicUsize>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let count = Arc::new(AtomicUsize::new(0));
@@ -677,11 +765,12 @@ mod tests {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else { return };
                 let n = seen.fetch_add(1, Ordering::SeqCst);
+                let args = args.to_string();
                 tokio::spawn(async move {
                     read_http_request(&mut sock).await;
                     let chunks = if n == 0 {
                         vec![
-                            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"echo hi\"}"}}]}}]}),
+                            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":tool,"arguments":args}}]}}]}),
                             json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
                         ]
                     } else {
@@ -737,11 +826,15 @@ mod tests {
 
     impl Client {
         async fn start() -> Self {
+            Self::start_calling("bash", json!({"command": "echo hi"})).await
+        }
+
+        async fn start_calling(tool: &'static str, args: Value) -> Self {
             static KEY: std::sync::Once = std::sync::Once::new();
             // SAFETY: set once, before any test thread reads this variable,
             // and no other code touches it.
             KEY.call_once(|| unsafe { std::env::set_var(KEY_ENV, "test-key") });
-            let (base, _) = fake_openai().await;
+            let (base, _) = fake_openai_calling(tool, args).await;
             let ep = Endpoint {
                 name: "fake".into(),
                 base_url: base,
@@ -752,7 +845,9 @@ mod tests {
             let rules = Rules::new(thor_core::permissions::default_rules(), None).unwrap();
             let (ours, theirs) = tokio::io::duplex(1 << 16);
             let (sr, sw) = tokio::io::split(theirs);
-            let server = tokio::spawn(serve_io(sr, sw, thor_core::http_client(), ep, rules));
+            // No configured MCP servers: tests must not start the developer's own.
+            let none: McpConfig = Arc::new(|_: &Path| mcp::Loaded::default());
+            let server = tokio::spawn(serve_io(sr, sw, thor_core::http_client(), ep, rules, none));
             let (cr, cw) = tokio::io::split(ours);
             Self { lines: BufReader::new(cr).lines(), w: cw, server }
         }
@@ -865,6 +960,70 @@ mod tests {
         assert_eq!(text, "done");
 
         c.finish().await;
+    }
+
+    #[test]
+    fn parses_acp_mcp_servers() {
+        let s = acp_mcp_servers(&json!([
+            {"name": "fs", "command": "srv", "args": ["-v"], "env": [{"name": "K", "value": "v"}]},
+            {"type": "http", "name": "web", "url": "https://x.test/mcp", "headers": [{"name": "A", "value": "b"}]},
+            {"type": "sse", "name": "old", "url": "https://x.test/sse", "headers": []},
+            {"command": "nameless"}
+        ]));
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0].config.command.as_deref(), Some("srv"));
+        assert_eq!(s[0].config.args, ["-v"]);
+        assert_eq!(s[0].config.env["K"], "v");
+        assert_eq!(s[1].config.kind.as_deref(), Some("http"));
+        assert_eq!(s[1].config.headers["A"], "b");
+        assert!(s.iter().all(|e| e.source == mcp::Source::Client));
+    }
+
+    /// A stdio MCP server in sh with one tool, `hello`; it answers requests 1-3 in order.
+    const SH_SERVER: &str = r#"
+read line
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"sh","version":"0"}}}'
+read line
+read line
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"hello","description":"Say hello","inputSchema":{"type":"object"}}]}}'
+read line
+printf '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"hello %s"}]}}\n' "$GREETING"
+read line
+"#;
+
+    #[tokio::test]
+    async fn session_mcp_servers_offer_tools() {
+        let dir = std::env::temp_dir().join(format!("thor-acp-mcp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("server.sh");
+        std::fs::write(&script, SH_SERVER).unwrap();
+
+        let mut c = Client::start_calling("mcp__sh__hello", json!({})).await;
+        let cwd = std::env::temp_dir().canonicalize().unwrap();
+        c.send(json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":cwd,"mcpServers":[
+            {"name":"sh","command":"sh","args":[script],"env":[{"name":"GREETING","value":"world"}]},
+            {"name":"broken","command":"/nonexistent/thor-mcp","args":[],"env":[]}
+        ]}}))
+        .await;
+        let (_, r) = c.recv_until(|m| m["id"] == 1).await;
+        let sid = r["result"]["sessionId"].as_str().expect("sessionId").to_owned();
+
+        c.prompt(2, &sid, "greet").await;
+        // No rule covers MCP tools, so the client is asked.
+        let (before, ask) = c.recv_until(is_permission_request).await;
+        let started = updates(&before, "tool_call");
+        assert_eq!(started[0]["kind"], "other");
+        assert_eq!(ask["params"]["toolCall"]["toolCallId"], "c1");
+        c.send(json!({"jsonrpc":"2.0","id":ask["id"],"result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}))
+            .await;
+        let (before, done) = c.recv_until(|m| m["id"] == 2).await;
+        assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+        let finished = updates(&before, "tool_call_update");
+        assert_eq!(finished[0]["status"], "completed", "{finished:?}");
+        assert_eq!(finished[0]["content"][0]["content"]["text"], "hello world");
+
+        c.finish().await;
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

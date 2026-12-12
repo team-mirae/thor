@@ -37,6 +37,8 @@ pub struct Agent {
     pub history: Vec<Message>,
     /// Session totals.
     pub usage: Usage,
+    /// MCP servers whose tools (`mcp__<server>__<tool>`) the model may call.
+    pub mcp: Option<std::sync::Arc<crate::mcp::McpClients>>,
     next_request: u64,
 }
 
@@ -56,7 +58,7 @@ pub fn system_prompt(cwd: &std::path::Path) -> String {
 
 impl Agent {
     pub fn new(http: reqwest::Client, endpoint: Endpoint, cwd: PathBuf, rules: Rules) -> Self {
-        Self { http, endpoint, cwd, rules, history: Vec::new(), usage: Usage::default(), next_request: 1 }
+        Self { http, endpoint, cwd, rules, history: Vec::new(), usage: Usage::default(), mcp: None, next_request: 1 }
     }
 
     /// Make the history valid after a turn was stopped part-way: every tool
@@ -101,7 +103,10 @@ impl Agent {
         self.repair();
         host.emit(EventKind::UserMessage { text: text.to_owned() });
         self.push_user(vec![Block::Text { text: text.to_owned() }]);
-        let specs = crate::tools::specs();
+        let mut specs = crate::tools::specs();
+        if let Some(m) = &self.mcp {
+            specs.extend(m.specs());
+        }
         let system = system_prompt(&self.cwd);
 
         for _ in 0..MAX_TURNS {
@@ -193,6 +198,7 @@ impl Agent {
 
         let outcome = match refused {
             Some(msg) => crate::tools::Outcome { ok: false, summary: "denied".into(), output: msg },
+            None if tool.starts_with(crate::mcp::PREFIX) => crate::mcp::run(self.mcp.as_deref(), tool, input).await,
             None => crate::tools::run(tool, input, &self.cwd).await,
         };
         host.emit(EventKind::ToolResult {

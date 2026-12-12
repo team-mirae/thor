@@ -114,6 +114,11 @@ pub struct Config {
     /// OS sandbox for the `bash` tool and write checks for `write` and `edit`.
     #[serde(default)]
     pub sandbox: crate::sandbox::SandboxConfig,
+    /// MCP servers for every session, as `[mcp_servers.<name>]` tables with
+    /// the `.mcp.json` keys (`command`, `args`, `env`, or `type = "http"`,
+    /// `url`, `headers`). See [`crate::mcp`].
+    #[serde(default)]
+    pub mcp_servers: std::collections::BTreeMap<String, crate::mcp::ServerConfig>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -244,6 +249,20 @@ name = "proxy-test"
 base_url = "https://proxy-test.example.com/v1"
 protocol = "openai"
 "#;
+
+    #[test]
+    fn mcp_servers_table() {
+        let c = Config::from_toml(&format!(
+            "{SAMPLE}\n[mcp_servers.gh]\ncommand = \"npx\"\nargs = [\"-y\", \"gh\"]\nenv = {{ T = \"${{GH}}\" }}\n\
+             [mcp_servers.web]\ntype = \"http\"\nurl = \"https://x.test/mcp\"\n"
+        ))
+        .unwrap();
+        assert_eq!(c.mcp_servers["gh"].args, ["-y", "gh"]);
+        assert_eq!(c.mcp_servers["gh"].env["T"], "${GH}");
+        assert_eq!(c.mcp_servers["web"].kind.as_deref(), Some("http"));
+        assert!(Config::from_toml(SAMPLE).unwrap().mcp_servers.is_empty());
+        assert!(matches!(Config::from_toml(&format!("mcp_server = 1\n{SAMPLE}")), Err(ConfigError::Parse(_))));
+    }
 
     #[test]
     fn parses_and_picks() {

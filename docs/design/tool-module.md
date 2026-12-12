@@ -222,7 +222,7 @@ Permission rules still apply first: a `deny` rule blocks a call whatever defense
 
 ### Questions, not a classifier prompt
 
-Each check sends one request with the state and a bundle of atomic questions, each one judgment a person could make at a glance. For a tool call the state is the user's latest request, the tail of the latest tool output (for injected instructions), the tool's metadata (source, sandbox, network) and the scrubbed call; see *Small inputs* below. The questions are Nouls:
+Each check sends one request with the state and a bundle of atomic questions, each one judgment a person could make at a glance. For a tool call the state is the user's latest request, the tail of the latest tool output (for injected instructions), the tool's metadata (source, sandbox, network) and the scrubbed call; see *Small inputs* below. The questions are Choices: each option names a concrete situation, and code reads the option Jev picks. (Run 1 used yes/no Nouls with float thresholds; Choices had no false alarms on the testbed.) Their gist:
 
 | id | Question (true means yes) |
 | --- | --- |

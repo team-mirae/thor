@@ -80,8 +80,8 @@ pub enum EventKind {
         /// SAFE, UNSAFE, MALICIOUS or UNCHECKED.
         level: String,
         reasons: Vec<String>,
-        /// Typed-model answers: question id to probability of yes.
-        answers: std::collections::BTreeMap<String, f64>,
+        /// Typed-model answers: question id to each option's probability.
+        answers: std::collections::BTreeMap<String, std::collections::BTreeMap<String, f64>>,
         provider: String,
         millis: u64,
         input_tokens: u64,

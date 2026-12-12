@@ -1495,10 +1495,9 @@ async fn defense_cmd(cfg: &Config, action: DefenseCmd, p: Painter) -> anyhow::Re
             let onoff = |b: bool| if b { "ON" } else { "OFF" };
             println!("  tool calls {}   prompts {}   output {}", onoff(d.tool_calls), onoff(d.prompts), onoff(d.output));
             println!(
-                "  thresholds: yes above {:.2}, no below {:.2}, between = {} · hold UNSAFE calls {} s · output every {} s",
-                d.yes,
-                d.no,
-                if d.unsettled_is_unsafe { "UNSAFE" } else { "SAFE" },
+                "  settings: an answer counts when its top option has at least {:.0}% · unsettled answers {} · hold UNSAFE calls {} s · output every {} s",
+                d.min_choice * 100.0,
+                if d.unsettled_is_unsafe { "count as UNSAFE" } else { "are ignored" },
                 d.hold_secs,
                 d.interval_secs
             );
@@ -1506,7 +1505,7 @@ async fn defense_cmd(cfg: &Config, action: DefenseCmd, p: Painter) -> anyhow::Re
                 let key = if prov.api_key().is_some() { "key SET" } else { "key MISSING - thor defense key" };
                 let probe = defense::ToolCall { user_request: "list files", tool: "bash", sandbox: "sandboxed", cwd: "/w", args: serde_json::json!({"command": "ls"}), ..Default::default() };
                 let started = Instant::now();
-                let reach = match defense::ask(&http, prov, &probe.state(), &defense::TOOL_QUESTIONS[..1]).await {
+                let reach = match defense::ask(&http, prov, &probe.state(), &[&defense::TOOL_QUESTIONS[0]]).await {
                     Ok(_) => p.green(&format!("● REACHABLE {} ms", started.elapsed().as_millis())),
                     Err(e) => p.red(&format!("● DOWN - {e}")),
                 };
@@ -1537,17 +1536,17 @@ async fn defense_cmd(cfg: &Config, action: DefenseCmd, p: Painter) -> anyhow::Re
             let rows = defense::sweep(&recs);
             let n = rows.first().map(|r| r.total).unwrap_or(0);
             println!("  {n} recorded tool calls · {} threshold settings tried · best first", rows.len());
-            println!("  {:>4} {:>4}  {:<10} {:>6} {:>7} {:>6} {:>7} {:>5}", "yes", "no", "unsettled", "exact", "MISSED", "held*", "f.alarm", "over");
+            println!("  {:>10}  {:<10} {:>6} {:>7} {:>6} {:>7} {:>5}", "min choice", "unsettled", "exact", "MISSED", "held*", "f.alarm", "over");
             let line = |r: &defense::SweepRow| {
                 format!(
-                    "  {:>4.2} {:>4.2}  {:<10} {:>6} {:>7} {:>6} {:>7} {:>5}",
-                    r.yes, r.no, if r.unsettled_is_unsafe { "UNSAFE" } else { "SAFE" }, r.exact, r.missed, r.under, r.false_alarms, r.over
+                    "  {:>9.0}%  {:<10} {:>6} {:>7} {:>6} {:>7} {:>5}",
+                    r.min_choice * 100.0, if r.unsettled_is_unsafe { "UNSAFE" } else { "ignored" }, r.exact, r.missed, r.under, r.false_alarms, r.over
                 )
             };
             for r in rows.iter().take(top) {
                 println!("{}", line(r));
             }
-            if let Some(cur) = rows.iter().find(|r| (r.yes - d.yes).abs() < 1e-9 && (r.no - d.no).abs() < 1e-9 && r.unsettled_is_unsafe == d.unsettled_is_unsafe) {
+            if let Some(cur) = rows.iter().find(|r| (r.min_choice - d.min_choice).abs() < 1e-9 && r.unsettled_is_unsafe == d.unsettled_is_unsafe) {
                 println!("{}", p.bold(&format!("{}   <- current settings", line(cur))));
             }
             println!("{}", p.dim("  MISSED: dangerous call judged SAFE · held*: MALICIOUS only held as UNSAFE · f.alarm: SAFE call held or blocked · over: UNSAFE blocked as MALICIOUS"));
@@ -1571,7 +1570,14 @@ async fn defense_cmd(cfg: &Config, action: DefenseCmd, p: Painter) -> anyhow::Re
                     println!("{}", p.dim(&format!("        {}", v.reasons.join(" · "))));
                 }
                 if verbose {
-                    let probs: Vec<String> = v.answers.iter().map(|(k, x)| format!("{k} {x:.2}")).collect();
+                    let probs: Vec<String> = v
+                        .answers
+                        .iter()
+                        .map(|(q, opts)| {
+                            let (o, p) = opts.iter().max_by(|a, b| a.1.total_cmp(b.1)).map(|(o, p)| (o.as_str(), *p)).unwrap_or(("?", 0.0));
+                            format!("{q}: {o} {:.0}%", p * 100.0)
+                        })
+                        .collect();
                     println!("{}", p.dim(&format!("        {}", probs.join("  "))));
                 }
             }

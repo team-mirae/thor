@@ -10,6 +10,7 @@ Today thor has four separate ways to give the model abilities: built-in tools (`
 2. **Any standard skill ports.** Claude and ChatGPT/Codex skills already share the open Agent Skills format (`SKILL.md`, agentskills.io); thor reads it unchanged. Anything else, like a custom GPT with Actions, has a written porting spec a frontier model can follow, and a checker.
 3. **One mental model.** A tool has a source, a network need, a sandbox class and a permission subject, whatever it came from.
 4. **Courier**: thor's own connector for HTTPS requests out and webhooks in, on ports the user approved.
+5. **Secret store**: per-session secrets the model can create and use but never read, so a developer can hand the agent an API key, or have it generate one, without the value entering the conversation.
 
 ## The tool record
 
@@ -20,7 +21,7 @@ Every tool, whatever its source, becomes one `Tool` in the registry:
 | `id` | Stable, namespaced: `fs.read`, `shell.user`, `mcp.github.create_issue`, `skill.pdf`, `courier.github.issues.create` |
 | `name` | Model-facing name, ≤64 chars `[A-Za-z0-9_-]` so it works for Anthropic and OpenAI: `fs_read`, `mcp__github__create_issue` |
 | `description`, `input_schema`, `output_schema` | As sent to the model. `output_schema` optional (MCP `outputSchema`, courier response schemas) |
-| `source` | `system` · `mcp` · `skill` · `courier` · `agent` (subagents) |
+| `source` | `system` · `mcp` · `skill` · `courier` · `secret` · `agent` (subagents) |
 | `network` | `none` (works offline) · `lan` · `internet` |
 | `sandbox` | `none` (pure) · `sandboxed` (Seatbelt/bubblewrap) · `user` (runs as you, unconfined) · `remote` (runs elsewhere: MCP over HTTP, courier) |
 | `subject` | Function of the input that permission rules match, e.g. `fs.write(src/main.rs)` |
@@ -145,6 +146,42 @@ max_body = "1MB"
 
 The cockpit gets `COURIER ● LISTENING :8787 (loopback) · 3 waiting` or `COURIER OFF`.
 
+### `secret`: the secret store
+
+A local tool that holds secrets for one session. The use case: a developer testing an app over the internet needs the agent to call it with an API key, or to create a test account with a strong password, without the key or password ever going into the model's context, the transcript or the provider's logs.
+
+**What the model can do**
+
+| Tool | Does | Returns to the model |
+| --- | --- | --- |
+| `secret.generate` | New random secret: `name`, `length`, `alphabet` (`alnum`, `alnum_symbols`, `hex`, `base64url`, `digits`, `lower`, or a custom character set) | `name`, length, alphabet, entropy in bits. **Not the value** |
+| `secret.put` | Store a value the model already has (e.g. one it read from a test server's response) | `name`, length |
+| `secret.list` | Names in this session, with how each was made, when, and where it has been used | names and metadata, no values |
+| `secret.delete` | Remove one | confirmation |
+
+There is no `secret.get`. The model uses a secret by reference, and thor substitutes the value at the last moment:
+
+- **courier**: `${secret:name}` in a header, query or body.
+- **shell**: `secrets = ["name"]` on a `shell.*` call puts the value in the command's environment as `THOR_SECRET_NAME` (or a variable name the call chooses). It never appears in the command text.
+- **fs.write / fs.edit**: `${secret:name}` in written content, e.g. a `.env` file for the app under test. The write is shown in the permission prompt with the placeholder, not the value.
+- **mcp**: `${secret:name}` in tool arguments, for servers that need a token passed in.
+
+**Scrubbing.** Any tool output, from any source, that contains a stored value has it replaced with `[secret:name]` before the model, transcript or event log sees it. That covers a test server echoing a key back, `env` output, or a log line.
+
+**Generation.** OS CSPRNG (`getrandom`), rejection sampling so every character of the alphabet is equally likely (no modulo bias). Custom alphabets are de-duplicated and need at least 2 characters; the result reports entropy (`length × log2(alphabet size)`), and generating under 64 bits asks first.
+
+**Per session, every device.** Secrets belong to one session and live with it in the shared session store, so whoever holds the session (terminal, web on any device, editor) can use them, and a cut-off holder can't. They are encrypted at rest (XChaCha20-Poly1305) with a key kept in the OS keychain of the machine that stores the sessions, and deleted with the session. They never leave that machine: other devices reach them only through thord, and only by reference.
+
+**What the user can do.** The user, not the model, can see and set values:
+
+- `/secret` in the terminal lists names and metadata; `/secret show NAME` reveals one in the cockpit until the next keypress, never in the transcript; `/secret set NAME` takes a masked value (the way to hand the agent a real API key).
+- The web UI has a Secrets panel in the session with the same actions, for the holder only.
+- `/secret keep NAME ENDPOINT-OR-KEY` copies one into the permanent key store (`auth.json`) when a test key should outlive the session.
+
+**Permissions**: `secret.generate`, `secret.put`, `secret.list`, `secret.delete` are allowed by default (they only touch the session's own store); using a secret is part of the call that uses it, so the prompt reads e.g. `courier.myapp.login  POST https://staging.example.com/login  body uses ${secret:test_password}`.
+
+The cockpit gets `SECRETS 2 IN SESSION · values hidden from the model`.
+
 ### `agent`: subagents
 
 The `task` tool becomes `agent.task`. Its child agents get a restricted registry: same tools minus `agent.*`, and optionally a smaller set named in the call.
@@ -169,6 +206,9 @@ pattern = "courier.github.*(*)"
 [[rule]]
 action = "ask"
 pattern = "mcp.*(*)"
+[[rule]]
+action = "allow"
+pattern = "secret.*(*)"
 ```
 
 Old rules map automatically: `read` → `fs.read`, `bash` → `shell.sandboxed`, `mcp__s__t` → `mcp.s.t`.
@@ -180,6 +220,7 @@ Every tool declares its network need. `thor --offline`, or no network detected, 
 ## In the cockpit and web UI
 
 - `TOOLS 23 READY · 1 DOWN (github: 401) · 2 NEED APPROVAL`. One reading, always visible, with the first problem named.
+- `SECRETS 2 IN SESSION · values hidden from the model`.
 - `/tools` lists every tool: id, source, network, sandbox, state, provenance and the rule that currently applies. The web UI gets a Tools page with the same columns.
 
 ## Module layout
@@ -193,6 +234,7 @@ thor-core/src/tool/
   mcp/            client.rs, stdio.rs, http.rs, sse_legacy.rs, oauth.rs, map.rs (tools/resources/prompts/skills)
   skill/          format.rs (Agent Skills), discover.rs, import.rs, check.rs
   courier/        out.rs, listen.rs, inbox.rs, openapi.rs, verify.rs
+  secret/         store.rs (encrypted per-session store), generate.rs (CSPRNG, alphabets), substitute.rs (${secret:…}), scrub.rs
   agent.rs        subagents
 ```
 
@@ -205,7 +247,8 @@ thor-core/src/tool/
 3. **MCP completeness.** Resources, prompts, elicitation, OAuth, legacy SSE, 2026-07-28 negotiation, structured output, image content, skills over MCP.
 4. **Courier out.** Routes, OpenAPI import, key-store secrets, logging.
 5. **Courier in.** Listeners, verification, inbox/reply, holder handover.
-6. **Porting.** `docs/porting.md`, `thor tool check`, `thor tool import` (folders, zips, custom-GPT exports, Claude Desktop / Code / Codex configs).
+6. **Secret store.** Generate/put/list/delete, substitution into courier, shell, fs and MCP, output scrubbing, `/secret` and the web panel. Can move earlier: it only needs phase 1 and is useful with the shell and fs alone.
+7. **Porting.** `docs/porting.md`, `thor tool check`, `thor tool import` (folders, zips, custom-GPT exports, Claude Desktop / Code / Codex configs).
 
 ## Open questions
 
@@ -214,3 +257,6 @@ thor-core/src/tool/
 - **Model-facing names.** Keep today's `mcp__server__tool` names for compatibility with prompts written for Claude Code, or switch to `mcp_server_tool`?
 - **OAuth for MCP in the terminal.** Open the browser automatically, or print the URL in the cockpit and wait?
 - **Sampling.** It's deprecated in the spec; support it only when a server still asks, behind a permission prompt (proposed), or not at all?
+- **Secrets the model must show the user.** E.g. "generate a password for the test account and tell me what it is." Proposed: the model can't; it says the password is in `/secret show NAME`. Alternative: a `secret.reveal_to_user` tool that displays it in the cockpit without returning it to the model.
+- **Secret key storage.** OS keychain on the session machine (proposed), or a 0600 key file next to the store for headless Linux without a secret service?
+- **Scrubbing short secrets.** Values under 8 characters would scrub innocent text (a 4-digit PIN matches dates). Proposed: refuse to scrub them and warn when storing one.

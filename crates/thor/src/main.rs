@@ -114,6 +114,7 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
         }
         None => store::new_id(),
     };
+    agent.session_id = id.clone();
 
     header(p, &agent, &id);
     let mut host = Cli::new(p, interactive);

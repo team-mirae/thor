@@ -320,8 +320,13 @@ mod tests {
         d
     }
 
-    fn rand_suffix() -> u128 {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    /// Unique per call: macOS clocks tick in microseconds, so a timestamp
+    /// alone collides between tests running in parallel.
+    fn rand_suffix() -> String {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        format!("{nanos}-{}", N.fetch_add(1, Ordering::Relaxed))
     }
 
     #[tokio::test]

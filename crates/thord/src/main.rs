@@ -21,6 +21,7 @@ use std::sync::{Arc, RwLock};
 use thor_core::agent::Agent;
 use thor_core::config::Config;
 use thor_core::events::{Decision, EventKind};
+use thor_core::mcp::{self, McpClients};
 use thor_core::permissions::Rules;
 use thor_core::selftest::Probe;
 
@@ -39,6 +40,8 @@ struct App {
     cfg: Config,
     http: thor_core::reqwest::Client,
     rules: Rules,
+    /// MCP servers started once at startup and shared by every session.
+    mcp: Arc<McpClients>,
     store: Store,
     ready: AtomicBool,
     selftest: RwLock<(Vec<Probe>, Option<String>)>,
@@ -53,7 +56,36 @@ type Shared = Arc<App>;
 impl App {
     fn make_agent(&self, endpoint: &str, cwd: &Path) -> Option<Agent> {
         let ep = self.cfg.endpoint(endpoint).ok()?.clone();
-        Some(Agent::new(self.http.clone(), ep, cwd.to_path_buf(), self.rules.clone()))
+        let mut agent = Agent::new(self.http.clone(), ep, cwd.to_path_buf(), self.rules.clone());
+        agent.mcp = shared_mcp(&self.mcp);
+        Some(agent)
+    }
+}
+
+fn shared_mcp(m: &Arc<McpClients>) -> Option<Arc<McpClients>> {
+    (!m.is_empty()).then(|| m.clone())
+}
+
+/// Start the operator's `[mcp_servers]` and `~/.config/thor/mcp.json`.
+/// Project `.mcp.json` files are not read: the daemon serves many working
+/// directories and has no terminal to ask about trusting one.
+async fn start_mcp(cfg: &Config, http: &thor_core::reqwest::Client) -> McpClients {
+    let loaded = mcp::load(&cfg.mcp_servers, None, &mcp::Trust::default());
+    for p in &loaded.problems {
+        eprintln!("thord: mcp: {p}");
+    }
+    McpClients::start(loaded.entries, &mcp::StartOptions::new(http.clone(), None)).await
+}
+
+fn print_mcp(clients: &McpClients) {
+    for s in clients.status() {
+        match &s.error {
+            None => eprintln!("  mcp       {} · {} tools", s.name, s.tools.len()),
+            Some(e) => eprintln!("  mcp       {} · error: {e}", s.name),
+        }
+    }
+    for w in &clients.warnings {
+        eprintln!("thord: mcp: {w}");
     }
 }
 
@@ -76,11 +108,14 @@ async fn main() -> anyhow::Result<()> {
     let web_addr = cfg.daemon.web.clone();
     check_loopback(&web_addr)?;
 
+    let mcp = Arc::new(start_mcp(&cfg, &http).await);
     let dir = Store::default_dir();
     // Build agents for saved sessions before the App exists.
     let factory = |name: &str, cwd: &Path| -> Option<Agent> {
         let ep = cfg.endpoint(name).ok()?.clone();
-        Some(Agent::new(http.clone(), ep, cwd.to_path_buf(), rules.clone()))
+        let mut agent = Agent::new(http.clone(), ep, cwd.to_path_buf(), rules.clone());
+        agent.mcp = shared_mcp(&mcp);
+        Some(agent)
     };
     let (store, problems) = Store::open(dir.clone(), &factory)?;
     for p in problems {
@@ -90,6 +125,7 @@ async fn main() -> anyhow::Result<()> {
     let app = Arc::new(App {
         http: http.clone(),
         rules: rules.clone(),
+        mcp,
         store,
         ready: AtomicBool::new(false),
         selftest: RwLock::new((Vec::new(), None)),
@@ -103,6 +139,7 @@ async fn main() -> anyhow::Result<()> {
     eprintln!("  sessions  {}", dir.display());
     eprintln!("  auth      stub: every request is allowed");
     eprintln!("  sandbox   {}", sandbox.backend.name());
+    print_mcp(&app.mcp);
 
     // Self-test in the background; /readyz turns 200 when it finishes.
     {
@@ -197,6 +234,7 @@ fn router(app: Shared) -> Router {
         .route("/status", get(status))
         .route("/endpoints", get(endpoints))
         .route("/permissions", get(permissions))
+        .route("/mcp", get(mcp_servers))
         .route("/sessions", get(list_sessions).post(create_session))
         .route("/sessions/{id}", get(get_session))
         .route("/sessions/{id}/messages", post(post_message))
@@ -282,6 +320,10 @@ async fn endpoints(AxState(app): AxState<Shared>) -> Json<serde_json::Value> {
 
 async fn permissions(AxState(app): AxState<Shared>) -> Json<serde_json::Value> {
     Json(json!({ "source": app.rules.source, "rules": app.rules.rules() }))
+}
+
+async fn mcp_servers(AxState(app): AxState<Shared>) -> Json<Vec<mcp::ServerStatus>> {
+    Json(app.mcp.status())
 }
 
 async fn list_sessions(AxState(app): AxState<Shared>) -> Json<Vec<Meta>> {

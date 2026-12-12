@@ -6,6 +6,7 @@ pub mod config;
 pub mod events;
 pub mod hooks;
 pub mod instructions;
+pub mod mcp;
 pub mod permissions;
 pub mod provider;
 pub mod sandbox;

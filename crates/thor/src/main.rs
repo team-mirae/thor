@@ -12,11 +12,13 @@ mod store;
 use clap::{Parser, Subcommand};
 use futures::future::BoxFuture;
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 use thor_core::agent::{Agent, Ask, Host};
 use thor_core::config::{Config, Endpoint};
 use thor_core::events::{Decision, EventKind, StopReason};
+use thor_core::mcp::{self, McpClients};
 use thor_core::permissions::Rules;
 use thor_core::term::Painter;
 use tokio::sync::mpsc;
@@ -71,6 +73,19 @@ enum Cmd {
         #[arg(long, short)]
         endpoint: Option<String>,
     },
+    /// MCP servers: from the operator config, ~/.config/thor/mcp.json and ./.mcp.json.
+    Mcp {
+        #[command(subcommand)]
+        cmd: McpCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum McpCmd {
+    /// Start the configured servers and list their tools.
+    List,
+    /// Trust the working directory's .mcp.json as it is now, so its servers start.
+    Trust,
 }
 
 #[derive(Subcommand)]
@@ -168,13 +183,11 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
             cfg.pick(endpoint.as_deref())?;
             return acp::serve(cfg, endpoint).await;
         }
+        Some(Cmd::Mcp { cmd }) => return mcp_command(cmd, &cfg, &resolve_cwd(args.cwd)?, p).await,
         None => {}
     }
 
-    let cwd = match args.cwd {
-        Some(d) => std::fs::canonicalize(&d).map_err(|e| anyhow::anyhow!("{}: {e}", d.display()))?,
-        None => std::env::current_dir()?,
-    };
+    let cwd = resolve_cwd(args.cwd)?;
     let rules = Rules::load_user()?;
 
     let saved = match &args.resume {
@@ -206,6 +219,7 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
 
     header(p, &agent, &id);
     let mut host = Cli::new(p, interactive);
+    agent.mcp = start_mcp(&cfg, &agent.cwd, &mut host).await?;
     if interactive && agent.endpoint.key_required && agent.endpoint.api_key().is_none() {
         eprintln!("{}", p.dim(&format!("  no API key for {} · /auth to set one", agent.endpoint.name)));
     }
@@ -279,6 +293,117 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
                 std::process::exit(1);
             }
             break;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_cwd(dir: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+    Ok(match dir {
+        Some(d) => std::fs::canonicalize(&d).map_err(|e| anyhow::anyhow!("{}: {e}", d.display()))?,
+        None => std::env::current_dir()?,
+    })
+}
+
+/// Start the session's MCP servers and print a line for each. An untrusted
+/// project `.mcp.json` is offered for approval on a terminal and skipped
+/// otherwise.
+async fn start_mcp(cfg: &Config, cwd: &Path, host: &mut Cli) -> anyhow::Result<Option<Arc<McpClients>>> {
+    let p = host.p;
+    let mut trust = mcp::Trust::load_user();
+    let mut loaded = mcp::load(&cfg.mcp_servers, Some(cwd), &trust);
+    for problem in &loaded.problems {
+        eprintln!("  {} {problem}", p.red("mcp:"));
+    }
+    if let Some(u) = loaded.untrusted.clone() {
+        if host.interactive && host.confirm_project_mcp(&u).await {
+            trust.trust(&u.path, &u.content)?;
+            loaded.accept_untrusted();
+        } else {
+            eprintln!(
+                "{}",
+                p.dim(&format!(
+                    "  mcp: {} is not trusted; its servers were not started (thor mcp trust)",
+                    tilde(&u.path)
+                ))
+            );
+        }
+    }
+    if loaded.entries.is_empty() {
+        return Ok(None);
+    }
+    let opts = mcp::StartOptions::new(thor_core::http_client(), Some(cwd.to_path_buf()));
+    let clients = McpClients::start(loaded.entries, &opts).await;
+    print_mcp_lines(&clients, p);
+    Ok(Some(Arc::new(clients)))
+}
+
+fn print_mcp_lines(clients: &McpClients, p: Painter) {
+    for s in clients.status() {
+        match &s.error {
+            None => {
+                let n = s.tools.len();
+                eprintln!("{}", p.dim(&format!("  mcp {} · {n} tool{}", s.name, if n == 1 { "" } else { "s" })));
+            }
+            Some(e) => eprintln!("{} {}", p.dim(&format!("  mcp {} ·", s.name)), p.red(&one_line(e))),
+        }
+    }
+    for w in &clients.warnings {
+        eprintln!("{}", p.dim(&format!("  mcp: {w}")));
+    }
+}
+
+/// `thor mcp list` and `thor mcp trust`.
+async fn mcp_command(cmd: McpCmd, cfg: &Config, cwd: &Path, p: Painter) -> anyhow::Result<()> {
+    let mut trust = mcp::Trust::load_user();
+    let loaded = mcp::load(&cfg.mcp_servers, Some(cwd), &trust);
+    for problem in &loaded.problems {
+        eprintln!("{} {problem}", p.red("error:"));
+    }
+    match cmd {
+        McpCmd::Trust => {
+            let Some(u) = loaded.untrusted else {
+                let file = cwd.join(".mcp.json");
+                if file.exists() {
+                    eprintln!("{} is already trusted", tilde(&file));
+                } else {
+                    eprintln!("no {} here", tilde(&file));
+                }
+                return Ok(());
+            };
+            trust.trust(&u.path, &u.content)?;
+            println!("trusted {}; these servers will start with thor sessions here:", tilde(&u.path));
+            for (name, target) in &u.servers {
+                println!("  {name}  {target}");
+            }
+        }
+        McpCmd::List => {
+            let untrusted = loaded.untrusted.clone();
+            if loaded.entries.is_empty() && untrusted.is_none() {
+                println!("no MCP servers configured (see `.mcp.json`, ~/.config/thor/mcp.json, [mcp_servers])");
+                return Ok(());
+            }
+            let opts = mcp::StartOptions::new(thor_core::http_client(), Some(cwd.to_path_buf()));
+            let clients = McpClients::start(loaded.entries, &opts).await;
+            for s in clients.status() {
+                let state = match &s.error {
+                    None => format!("{} tool{}", s.tools.len(), if s.tools.len() == 1 { "" } else { "s" }),
+                    Some(e) => p.red(&format!("error: {}", one_line(e))),
+                };
+                println!("{}  {}  {}", p.bold(&s.name), p.dim(&format!("{} · {} · {}", s.source.name(), s.transport, s.target)), state);
+                for t in &s.tools {
+                    println!("    {}  {}", t.name, p.dim(&one_line(&t.description)));
+                }
+            }
+            for w in &clients.warnings {
+                println!("{}", p.dim(w));
+            }
+            if let Some(u) = untrusted {
+                println!("{}", p.dim(&format!("{} is not trusted (thor mcp trust); not started:", tilde(&u.path))));
+                for (name, target) in &u.servers {
+                    println!("{}", p.dim(&format!("  {name}  {target}")));
+                }
+            }
         }
     }
     Ok(())
@@ -646,6 +771,22 @@ impl Cli {
         self.interactive && !self.waiting && std::io::stderr().is_terminal()
     }
 
+    /// Ask whether to start the servers in a project `.mcp.json`.
+    async fn confirm_project_mcp(&mut self, u: &mcp::Untrusted) -> bool {
+        let p = self.p;
+        eprintln!("  {} {} wants to start MCP servers:", p.red_tag(" MCP "), tilde(&u.path));
+        for (name, target) in &u.servers {
+            eprintln!("        {name}  {}", p.dim(target));
+        }
+        eprint!("        they run as you, outside the sandbox. trust this file? {} yes {} no {} ", p.bold("[y]"), p.bold("[n]"), p.red("›"));
+        let _ = std::io::stderr().flush();
+        let answer = tokio::select! {
+            l = self.lines.recv() => l.unwrap_or_default(),
+            _ = tokio::signal::ctrl_c() => String::new(),
+        };
+        matches!(answer.trim(), "y" | "yes")
+    }
+
     async fn read_prompt(&mut self) -> Option<String> {
         eprint!("{} ", self.p.red("›"));
         let _ = std::io::stderr().flush();
@@ -813,5 +954,9 @@ mod tests {
         assert!(matches!(Args::try_parse_from(["thor", "setup"]).unwrap().cmd, Some(Cmd::Setup)));
         // A prompt word that isn't a subcommand still reads as a prompt.
         assert!(Args::try_parse_from(["thor", "set", "up", "ci"]).unwrap().cmd.is_none());
+        assert!(matches!(
+            Args::try_parse_from(["thor", "-C", "/tmp", "mcp", "list"]).unwrap().cmd,
+            Some(Cmd::Mcp { cmd: McpCmd::List })
+        ));
     }
 }

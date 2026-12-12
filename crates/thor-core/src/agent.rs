@@ -45,6 +45,8 @@ pub struct Agent {
     pub dirs: crate::Dirs,
     /// Reloaded from the settings files at the start of each turn.
     hooks: crate::hooks::Hooks,
+    /// MCP servers whose tools (`mcp__<server>__<tool>`) the model may call.
+    pub mcp: Option<std::sync::Arc<crate::mcp::McpClients>>,
     next_request: u64,
 }
 
@@ -80,6 +82,7 @@ impl Agent {
             session_id: String::new(),
             dirs: crate::Dirs::from_env(),
             hooks: Default::default(),
+            mcp: None,
             next_request: 1,
         }
     }
@@ -143,6 +146,9 @@ impl Agent {
         self.push_user(blocks);
         let skills = crate::skills::discover(&self.cwd, &self.dirs);
         let mut specs = crate::tools::specs();
+        if let Some(m) = &self.mcp {
+            specs.extend(m.specs());
+        }
         if !skills.is_empty() {
             specs.push(crate::skills::spec());
         }
@@ -271,6 +277,7 @@ impl Agent {
         let mut outcome = match refused {
             Some(msg) => crate::tools::Outcome { ok: false, summary: "denied".into(), output: msg },
             None if tool == "skill" => crate::skills::run(input, &self.cwd, &self.dirs),
+            None if tool.starts_with(crate::mcp::PREFIX) => crate::mcp::run(self.mcp.as_deref(), tool, input).await,
             None => crate::tools::run(tool, input, &self.cwd).await,
         };
         if ran {

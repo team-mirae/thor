@@ -70,6 +70,54 @@ Without a permissions file the defaults allow `read`, `glob`, `grep` and `skill`
 { "source": "/Users/me/.config/thor/permissions.toml", "rules": [ { "action": "ask", "pattern": "bash(*)" } ] }
 ```
 
+## MCP servers
+
+`GET /api/mcp` lists the Model Context Protocol servers thord started at
+startup. They are shared by every session; their tools reach the model as
+`mcp__<server>__<tool>`.
+
+```json
+[
+  {
+    "name": "github", "source": "operator", "transport": "stdio",
+    "target": "npx -y @modelcontextprotocol/server-github",
+    "ok": true, "error": null, "protocol_version": "2025-06-18",
+    "server_info": { "name": "github-mcp", "version": "1.0.0" },
+    "tools": [ { "name": "mcp__github__get_issue", "tool": "get_issue", "description": "Get an issue" } ]
+  },
+  {
+    "name": "web", "source": "user", "transport": "http", "target": "https://mcp.example.com/mcp",
+    "ok": false, "error": "initialize: HTTP 401 Unauthorized: ...", "protocol_version": null,
+    "server_info": null, "tools": []
+  }
+]
+```
+
+`source` is `operator` (`[mcp_servers]` in `thord.toml`) or `user`
+(`~/.config/thor/mcp.json`, in the Claude Code `.mcp.json` format). thord does
+not read project `.mcp.json` files. `target` is the command line or URL; env
+and header values are never shown. A server that failed to start keeps its
+`error` and offers no tools; restart thord to retry.
+
+```toml
+[mcp_servers.github]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+env = { GITHUB_PERSONAL_ACCESS_TOKEN = "${GITHUB_TOKEN}" }
+
+[mcp_servers.web]
+type = "http"
+url = "https://mcp.example.com/mcp"
+headers = { Authorization = "Bearer ${WEB_MCP_TOKEN}" }
+```
+
+`${VAR}` and `${VAR:-default}` are read from thord's environment. Stdio
+servers run as thord's user, outside the `bash` sandbox: they are programs the
+operator chose to run. Their tool calls still go through permission rules:
+the subject is the full tool name (`mcp__github__get_issue(*)`, or
+`mcp(mcp__github__*)` for a whole server), and with no matching rule the user
+is asked.
+
 ## Sessions
 
 Session object:

@@ -21,7 +21,6 @@ Today thor has four separate ways to give the model abilities: built-in tools (`
 2. **Any standard skill ports.** Claude and ChatGPT/Codex skills already share the open Agent Skills format (`SKILL.md`, agentskills.io); thor reads it unchanged. Anything else, like a custom GPT with Actions, has a written porting spec a frontier model can follow, and a checker.
 3. **One mental model.** A tool has a source, a network need, a sandbox class and a permission subject, whatever it came from.
 4. **Courier**: thor's own connector for HTTPS requests out and webhooks in, on ports the user approved.
-@@DEF models such as Jev check prompts, model output and tool calls, and say SAFE, UNSAFE or MALICIOUS. Set up with `/defence` (or `/defense`).
 5. **Secret store**: per-session secrets the model can create and use but never read, so a developer can hand the agent an API key, or have it generate one, without the value entering the conversation.
 6. **Defence**: typed models such as Jev, or any API with the same shape, check user prompts, model output and tool calls, and say SAFE, UNSAFE or MALICIOUS. Set up with `/defence` (or `/defense`).
 

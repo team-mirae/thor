@@ -1,0 +1,276 @@
+// Builds the session feed from thord events (docs/api.md § Events).
+// Pure and synchronous so it can be unit-tested and used with useReducer.
+
+import type {
+  Decision,
+  Session,
+  SessionEvent,
+  SessionState,
+  StopReason,
+  Usage,
+} from "../api/types";
+
+export interface ToolRow {
+  callId: string;
+  tool: string;
+  summary: string;
+  input: Record<string, unknown>;
+  result?: { ok: boolean; summary: string; output: string };
+}
+
+export type FeedItem =
+  | { kind: "user"; key: string; text: string; at: string }
+  | { kind: "assistant"; key: string; text: string; done: boolean }
+  | { kind: "tools"; key: string; rows: ToolRow[] }
+  | {
+      kind: "permission";
+      key: string;
+      requestId: string;
+      callId: string;
+      tool: string;
+      summary: string;
+      rule: string | null;
+      alwaysPattern: string;
+      decision?: Decision;
+      /** The turn ended before anyone answered; the request is no longer pending. */
+      expired?: boolean;
+    }
+  | { kind: "endpoint"; key: string; endpoint: string }
+  | { kind: "turn"; key: string; reason: StopReason }
+  | { kind: "error"; key: string; message: string };
+
+export interface FileRead {
+  path: string;
+  /** The read tool's result summary (e.g. `2.1 KB`), once it arrives. */
+  detail?: string;
+  callId: string;
+}
+
+export interface FeedState {
+  /** The session as last known: from GET /api/sessions/:id, then updated by events. */
+  session: Session | null;
+  items: FeedItem[];
+  /** Highest seq applied. Events at or below it are ignored (replays after reconnect). */
+  lastSeq: number;
+  filesRead: FileRead[];
+}
+
+export const emptyFeed: FeedState = { session: null, items: [], lastSeq: 0, filesRead: [] };
+
+export type FeedAction =
+  | { type: "reset" }
+  | { type: "init"; session: Session; events: SessionEvent[] }
+  | { type: "event"; event: SessionEvent }
+  | { type: "session"; session: Session };
+
+export function feedReducer(state: FeedState, action: FeedAction): FeedState {
+  switch (action.type) {
+    case "reset":
+      return emptyFeed;
+    case "init": {
+      let s: FeedState = { ...emptyFeed, session: action.session };
+      for (const ev of action.events) s = applyEvent(s, ev);
+      // The server's session object is authoritative for the current state.
+      return { ...s, session: action.session };
+    }
+    case "event":
+      return applyEvent(state, action.event);
+    case "session":
+      return { ...state, session: action.session };
+  }
+}
+
+/** Builds a feed from a list of events (used by tests and the initial load). */
+export function buildFeed(events: SessionEvent[], session: Session | null = null): FeedState {
+  let s: FeedState = { ...emptyFeed, session };
+  for (const ev of events) s = applyEvent(s, ev);
+  return s;
+}
+
+/** Path a read tool call refers to: `input.path`, `input.file_path`, else the summary. */
+export function readPath(input: Record<string, unknown>, summary: string): string {
+  for (const k of ["path", "file_path", "file"]) {
+    const v = input[k];
+    if (typeof v === "string" && v) return v;
+  }
+  return summary;
+}
+
+function patchSession(state: FeedState, patch: Partial<Session>): Session | null {
+  return state.session ? { ...state.session, ...patch } : null;
+}
+
+function withState(state: FeedState, next: SessionState): Session | null {
+  return patchSession(state, { state: next });
+}
+
+export function applyEvent(state: FeedState, ev: SessionEvent): FeedState {
+  if (typeof ev.seq === "number" && ev.seq <= state.lastSeq) return state;
+  const lastSeq = typeof ev.seq === "number" ? ev.seq : state.lastSeq;
+  const items = state.items;
+  const last = items[items.length - 1];
+  const key = `e${ev.seq}`;
+  const at = ev.at ? { updated_at: ev.at } : {};
+
+  switch (ev.type) {
+    case "user_message":
+      return {
+        ...state,
+        lastSeq,
+        items: [...closeAssistant(items), { kind: "user", key, text: ev.text, at: ev.at }],
+        session: patchSession(state, { state: "running", ...at }),
+      };
+
+    case "text_delta": {
+      if (last && last.kind === "assistant" && !last.done) {
+        const updated = { ...last, text: last.text + ev.text };
+        return { ...state, lastSeq, items: [...items.slice(0, -1), updated] };
+      }
+      return {
+        ...state,
+        lastSeq,
+        items: [...items, { kind: "assistant", key, text: ev.text, done: false }],
+      };
+    }
+
+    case "tool_call": {
+      const row: ToolRow = {
+        callId: ev.call_id,
+        tool: ev.tool,
+        summary: ev.summary,
+        input: ev.input ?? {},
+      };
+      const filesRead =
+        ev.tool === "read"
+          ? addFile(state.filesRead, {
+              path: readPath(row.input, ev.summary),
+              callId: ev.call_id,
+            })
+          : state.filesRead;
+      const base = closeAssistant(items);
+      const tail = base[base.length - 1];
+      const next: FeedItem[] =
+        tail && tail.kind === "tools"
+          ? [...base.slice(0, -1), { ...tail, rows: [...tail.rows, row] }]
+          : [...base, { kind: "tools", key, rows: [row] }];
+      return { ...state, lastSeq, items: next, filesRead };
+    }
+
+    case "tool_result": {
+      const result = { ok: ev.ok, summary: ev.summary, output: ev.output };
+      const next = items.map((it) =>
+        it.kind === "tools" && it.rows.some((r) => r.callId === ev.call_id)
+          ? {
+              ...it,
+              rows: it.rows.map((r) => (r.callId === ev.call_id ? { ...r, result } : r)),
+            }
+          : it,
+      );
+      const filesRead = state.filesRead.map((f) =>
+        f.callId === ev.call_id ? { ...f, detail: ev.ok ? ev.summary : `failed · ${ev.summary}` } : f,
+      );
+      return { ...state, lastSeq, items: next, filesRead };
+    }
+
+    case "permission_request":
+      return {
+        ...state,
+        lastSeq,
+        items: [
+          ...closeAssistant(items),
+          {
+            kind: "permission",
+            key,
+            requestId: ev.request_id,
+            callId: ev.call_id,
+            tool: ev.tool,
+            summary: ev.summary,
+            rule: ev.rule ?? null,
+            alwaysPattern: ev.always_pattern,
+          },
+        ],
+        session: withState(state, "waiting"),
+      };
+
+    case "permission_decision": {
+      const next = items.map((it) =>
+        it.kind === "permission" && it.requestId === ev.request_id
+          ? { ...it, decision: ev.decision }
+          : it,
+      );
+      const stillOpen = next.some((it) => it.kind === "permission" && !it.decision);
+      return {
+        ...state,
+        lastSeq,
+        items: next,
+        session:
+          state.session?.state === "waiting" && !stillOpen
+            ? withState(state, "running")
+            : state.session,
+      };
+    }
+
+    case "usage": {
+      const usage: Usage = { input_tokens: ev.input_tokens, output_tokens: ev.output_tokens };
+      return { ...state, lastSeq, session: patchSession(state, { usage }) };
+    }
+
+    case "endpoint_changed":
+      return {
+        ...state,
+        lastSeq,
+        items: [...closeAssistant(items), { kind: "endpoint", key, endpoint: ev.endpoint }],
+        session: patchSession(state, { endpoint: ev.endpoint }),
+      };
+
+    case "turn_done": {
+      const closed = expirePermissions(closeAssistant(items));
+      return {
+        ...state,
+        lastSeq,
+        items: ev.stop_reason === "end_turn" ? closed : [...closed, { kind: "turn", key, reason: ev.stop_reason }],
+        session: withState(state, ev.stop_reason === "stopped" ? "stopped" : "idle"),
+      };
+    }
+
+    case "error":
+      return {
+        ...state,
+        lastSeq,
+        items: [...closeAssistant(items), { kind: "error", key, message: ev.message }],
+        session: withState(state, "error"),
+      };
+
+    default:
+      // Unknown event types from a newer thord: remember the seq, show nothing.
+      return { ...state, lastSeq };
+  }
+}
+
+function closeAssistant(items: FeedItem[]): FeedItem[] {
+  const last = items[items.length - 1];
+  if (last && last.kind === "assistant" && !last.done) {
+    return [...items.slice(0, -1), { ...last, done: true }];
+  }
+  return items;
+}
+
+/** A finished turn leaves no request waiting: undecided cards become expired. */
+function expirePermissions(items: FeedItem[]): FeedItem[] {
+  if (!items.some((it) => it.kind === "permission" && !it.decision && !it.expired)) return items;
+  return items.map((it) => (it.kind === "permission" && !it.decision ? { ...it, expired: true } : it));
+}
+
+function addFile(files: FileRead[], f: FileRead): FileRead[] {
+  const rest = files.filter((x) => x.path !== f.path);
+  return [...rest, f];
+}
+
+/** The newest permission request that has no decision yet, if any. */
+export function openPermission(state: FeedState) {
+  for (let i = state.items.length - 1; i >= 0; i--) {
+    const it = state.items[i];
+    if (it.kind === "permission" && !it.decision && !it.expired) return it;
+  }
+  return undefined;
+}

@@ -2,29 +2,28 @@
 
 pub mod agent;
 pub mod auth;
+pub mod b64;
 pub mod compact;
 pub mod config;
 pub mod events;
 pub mod hooks;
 pub mod instructions;
 pub mod lease;
-pub mod mcp;
-pub mod permissions;
 pub mod provider;
 pub mod sandbox;
 pub mod selftest;
 pub mod setup;
-pub mod skills;
 pub mod sse;
 pub mod store;
-pub mod subagent;
 pub mod term;
+pub mod tool;
 #[cfg(test)]
 pub(crate) mod testutil;
-pub mod tools;
 pub mod update;
 
 pub use reqwest;
+/// The sources of tools, under the names they had before the `tool` module.
+pub use tool::{agent as subagent, mcp, policy as permissions, skill as skills};
 
 /// HTTP client used for endpoint calls.
 pub fn http_client() -> reqwest::Client {

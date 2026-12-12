@@ -3,6 +3,7 @@
 
 import type {
   Decision,
+  ElicitAction,
   Session,
   SessionEvent,
   SessionState,
@@ -48,9 +49,26 @@ export type FeedItem =
       /** The turn ended before anyone answered; the request is no longer pending. */
       expired?: boolean;
     }
+  | {
+      kind: "question";
+      key: string;
+      requestId: string;
+      source: string;
+      message: string;
+      mode: "form" | "url";
+      schema?: Record<string, unknown>;
+      url?: string;
+      action?: ElicitAction;
+      /** The turn ended before anyone answered. */
+      expired?: boolean;
+    }
   | { kind: "endpoint"; key: string; endpoint: string }
   | { kind: "turn"; key: string; reason: StopReason }
   | { kind: "compacted"; key: string; beforeTokens: number; afterMessages: number; strategy: string }
+  /** Something to tell the user that is not part of the conversation. */
+  | { kind: "note"; key: string; text: string }
+  /** A secret was shown on the holder's screen (never in the feed). */
+  | { kind: "secret"; key: string; name: string }
   | { kind: "error"; key: string; message: string };
 
 export interface FileRead {
@@ -67,9 +85,13 @@ export interface FeedState {
   /** Highest seq applied. Events at or below it are ignored (replays after reconnect). */
   lastSeq: number;
   filesRead: FileRead[];
+  /** Counts what may have changed the session's secrets: bumps reload the panel. */
+  secretsRev: number;
+  /** The newest secret the agent asked to show, from a live event only. */
+  reveal?: { name: string; seq: number };
 }
 
-export const emptyFeed: FeedState = { session: null, items: [], lastSeq: 0, filesRead: [] };
+export const emptyFeed: FeedState = { session: null, items: [], lastSeq: 0, filesRead: [], secretsRev: 0 };
 
 export type FeedAction =
   | { type: "reset" }
@@ -85,7 +107,8 @@ export function feedReducer(state: FeedState, action: FeedAction): FeedState {
       let s: FeedState = { ...emptyFeed, session: action.session };
       for (const ev of action.events) s = applyEvent(s, ev);
       // The server's session object is authoritative for the current state.
-      return { ...s, session: action.session };
+      // A value is shown for a live `secret_shown` only, not on every reload.
+      return { ...s, session: action.session, reveal: undefined };
     }
     case "event":
       return applyEvent(state, action.event);
@@ -155,7 +178,7 @@ export function applyEvent(state: FeedState, ev: SessionEvent): FeedState {
         input: ev.input ?? {},
       };
       const filesRead =
-        ev.tool === "read"
+        ev.tool === "fs.read" || ev.tool === "read"
           ? addFile(state.filesRead, {
               path: readPath(row.input, ev.summary),
               callId: ev.call_id,
@@ -183,8 +206,24 @@ export function applyEvent(state: FeedState, ev: SessionEvent): FeedState {
       const filesRead = state.filesRead.map((f) =>
         f.callId === ev.call_id ? { ...f, detail: ev.ok ? ev.summary : `failed · ${ev.summary}` } : f,
       );
-      return { ...state, lastSeq, items: next, filesRead };
+      // A secret tool finished: the panel's list may be out of date.
+      const tool = items
+        .flatMap((it) => (it.kind === "tools" ? it.rows : []))
+        .find((r) => r.callId === ev.call_id)?.tool;
+      const secretsRev = tool?.startsWith("secret.") ? state.secretsRev + 1 : state.secretsRev;
+      return { ...state, lastSeq, items: next, filesRead, secretsRev };
     }
+
+    case "secret_shown":
+      return {
+        ...state,
+        lastSeq,
+        items: [...closeAssistant(items), { kind: "secret", key, name: ev.name }],
+        reveal: { name: ev.name, seq: lastSeq },
+      };
+
+    case "notice":
+      return { ...state, lastSeq, items: [...closeAssistant(items), { kind: "note", key, text: ev.text }] };
 
     case "permission_request":
       return {
@@ -212,13 +251,47 @@ export function applyEvent(state: FeedState, ev: SessionEvent): FeedState {
           ? { ...it, decision: ev.decision }
           : it,
       );
-      const stillOpen = next.some((it) => it.kind === "permission" && !it.decision);
       return {
         ...state,
         lastSeq,
         items: next,
         session:
-          state.session?.state === "waiting" && !stillOpen
+          state.session?.state === "waiting" && !stillWaiting(next)
+            ? withState(state, "running")
+            : state.session,
+      };
+    }
+
+    case "elicitation":
+      return {
+        ...state,
+        lastSeq,
+        items: [
+          ...closeAssistant(items),
+          {
+            kind: "question",
+            key,
+            requestId: ev.request_id,
+            source: ev.source,
+            message: ev.message,
+            mode: ev.mode,
+            schema: ev.schema,
+            url: ev.url,
+          },
+        ],
+        session: withState(state, "waiting"),
+      };
+
+    case "elicitation_result": {
+      const next = items.map((it) =>
+        it.kind === "question" && it.requestId === ev.request_id ? { ...it, action: ev.action } : it,
+      );
+      return {
+        ...state,
+        lastSeq,
+        items: next,
+        session:
+          state.session?.state === "waiting" && !stillWaiting(next)
             ? withState(state, "running")
             : state.session,
       };
@@ -318,10 +391,22 @@ function closeAssistant(items: FeedItem[]): FeedItem[] {
   return items;
 }
 
-/** A finished turn leaves no request waiting: undecided cards become expired. */
+/** A permission request or a tool's question that nobody has answered yet. */
+function unanswered(it: FeedItem): boolean {
+  return (
+    (it.kind === "permission" && !it.decision && !it.expired) ||
+    (it.kind === "question" && !it.action && !it.expired)
+  );
+}
+
+function stillWaiting(items: FeedItem[]): boolean {
+  return items.some(unanswered);
+}
+
+/** A finished turn leaves nothing waiting: unanswered cards become expired. */
 function expirePermissions(items: FeedItem[]): FeedItem[] {
-  if (!items.some((it) => it.kind === "permission" && !it.decision && !it.expired)) return items;
-  return items.map((it) => (it.kind === "permission" && !it.decision ? { ...it, expired: true } : it));
+  if (!stillWaiting(items)) return items;
+  return items.map((it) => (unanswered(it) ? { ...it, expired: true } : it));
 }
 
 function addFile(files: FileRead[], f: FileRead): FileRead[] {

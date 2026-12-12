@@ -1,6 +1,6 @@
 # Draft: one `tool` module
 
-Status: draft for review, nothing built. 2026-12-12.
+Status: built on 2026-12-12 / 13, phases 1 to 7, in `crates/thor-core/src/tool/`. Defense is not in the code. What differs from this draft is listed under *As built* at the end.
 
 ## Decided (2026-12-12)
 
@@ -289,4 +289,19 @@ thor-core/src/tool/
 7. **Porting.** `docs/porting.md`, `thor tool check`, `thor tool import` (folders, zips, custom-GPT exports, Claude Desktop / Code / Codex configs).
 
 ## Still open
+
+## As built
+
+Where the code differs from the text above:
+
+- **`Tool` trait.** Plain boxed futures, no `async_trait`. There is no `CancellationToken`: stopping a turn drops the call's future, which kills child processes, abandons requests and tells a stdio MCP server the request was cancelled.
+- **Courier inbound runs only in thord's own sessions** (the web UI). A terminal session is not offered `courier.listen`; the bridge from the CLI to thord's listeners is not written. Approval of a port uses the ordinary permission rules; a port open beyond loopback is asked about every time.
+- **Secret keys off macOS** live in the process that made the secret. With thord and a terminal session running side by side on Linux, each reads only its own secrets. A file whose writer has stopped is deleted on the next start.
+- **Secrets are not deleted with the session**, because thor cannot delete sessions yet.
+- **MCP**: no Tasks extension, no resource subscriptions, no completions, no Client ID Metadata Documents (login uses dynamic client registration or a configured `oauth.client_id`). OAuth is tested against a stand-in authorization server only.
+- **Porting**: `thor tool import` takes skill folders, OpenAPI 3 JSON and MCP server lists. No zip archives, no YAML, no custom-GPT export files: `docs/porting.md` covers those by hand.
+- **Web UI**: question cards and a Secrets panel exist; the Tools page does not. `thor tool list --json` has the same data.
+- **Editors (`thor acp`)**: a server's question is cancelled and a secret is never shown there, since the protocol has no screen only the user sees.
+- **Permission files are not rewritten.** Old patterns are read as their new form on every load.
+- **Hooks** still see the names tools had before (`bash`, `read`, `mcp__server__tool`), so existing matchers keep working; both shells are `Bash` to a hook.
 

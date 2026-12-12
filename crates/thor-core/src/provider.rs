@@ -21,6 +21,9 @@ pub enum Block {
     Text { text: String },
     ToolUse { id: String, name: String, input: Value },
     ToolResult { tool_use_id: String, content: String, is_error: bool },
+    /// An image a tool returned (base64), in the user message after the
+    /// results. Sent only to endpoints that take images.
+    Image { mime_type: String, data: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -38,8 +41,8 @@ impl Message {
 /// A tool the model may call.
 #[derive(Debug, Clone)]
 pub struct ToolSpec {
-    pub name: &'static str,
-    pub description: &'static str,
+    pub name: String,
+    pub description: String,
     pub schema: Value,
 }
 
@@ -161,12 +164,12 @@ pub fn request_body(ep: &Endpoint, system: &str, history: &[Message], tools: &[T
             "tools": tools.iter().map(|t| json!({
                 "name": t.name, "description": t.description, "input_schema": t.schema,
             })).collect::<Vec<_>>(),
-            "messages": history.iter().map(anthropic_message).collect::<Vec<_>>(),
+            "messages": history.iter().map(|m| anthropic_message(m, ep.takes_images())).collect::<Vec<_>>(),
         }),
         Protocol::Openai => {
             let mut msgs = vec![json!({"role": "system", "content": system})];
             for m in history {
-                openai_messages(m, &mut msgs);
+                openai_messages(m, ep.takes_images(), &mut msgs);
             }
             json!({
                 "model": ep.model(),
@@ -200,22 +203,26 @@ pub fn request_body(ep: &Endpoint, system: &str, history: &[Message], tools: &[T
     body
 }
 
-fn anthropic_message(m: &Message) -> Value {
+fn anthropic_message(m: &Message, images: bool) -> Value {
     let content: Vec<Value> = m
         .content
         .iter()
-        .map(|b| match b {
-            Block::Text { text } => json!({"type": "text", "text": text}),
-            Block::ToolUse { id, name, input } => json!({"type": "tool_use", "id": id, "name": name, "input": input}),
-            Block::ToolResult { tool_use_id, content, is_error } => json!({
+        .filter_map(|b| match b {
+            Block::Text { text } => Some(json!({"type": "text", "text": text})),
+            Block::ToolUse { id, name, input } => Some(json!({"type": "tool_use", "id": id, "name": name, "input": input})),
+            Block::ToolResult { tool_use_id, content, is_error } => Some(json!({
                 "type": "tool_result", "tool_use_id": tool_use_id, "content": content, "is_error": is_error,
-            }),
+            })),
+            Block::Image { mime_type, data } if images => {
+                Some(json!({"type": "image", "source": {"type": "base64", "media_type": mime_type, "data": data}}))
+            }
+            Block::Image { .. } => None,
         })
         .collect();
     json!({"role": m.role, "content": content})
 }
 
-fn openai_messages(m: &Message, out: &mut Vec<Value>) {
+fn openai_messages(m: &Message, images: bool, out: &mut Vec<Value>) {
     let text: String = m
         .content
         .iter()
@@ -251,7 +258,23 @@ fn openai_messages(m: &Message, out: &mut Vec<Value>) {
                     out.push(json!({"role": "tool", "tool_call_id": tool_use_id, "content": content}));
                 }
             }
-            if !text.is_empty() {
+            let shown: Vec<Value> = m
+                .content
+                .iter()
+                .filter_map(|b| match b {
+                    Block::Image { mime_type, data } if images => {
+                        Some(json!({"type": "image_url", "image_url": {"url": format!("data:{mime_type};base64,{data}")}}))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !shown.is_empty() {
+                // A tool message is text only: the images follow as a user message.
+                let label = if text.is_empty() { "Images returned by the tool calls above.".to_owned() } else { text };
+                let mut parts = vec![json!({"type": "text", "text": label})];
+                parts.extend(shown);
+                out.push(json!({"role": "user", "content": parts}));
+            } else if !text.is_empty() {
                 out.push(json!({"role": "user", "content": text}));
             }
         }
@@ -475,6 +498,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn images_go_only_to_endpoints_that_take_them() {
+        let history = vec![
+            Message { role: Role::Assistant, content: vec![Block::ToolUse { id: "c1".into(), name: "mcp__cam__shot".into(), input: json!({}) }] },
+            Message {
+                role: Role::User,
+                content: vec![
+                    Block::ToolResult { tool_use_id: "c1".into(), content: "[image: image/png, 3 bytes]".into(), is_error: false },
+                    Block::Image { mime_type: "image/png".into(), data: "AAAA".into() },
+                ],
+            },
+        ];
+        let claude = Endpoint::new("a", "https://api.anthropic.com", Protocol::Anthropic);
+        let body = request_body(&claude, "s", &history, &[]);
+        let content = &body["messages"][1]["content"];
+        assert_eq!(content[0]["type"], "tool_result");
+        assert_eq!(content[1], json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}));
+
+        let openai = Endpoint::new("o", "https://api.openai.com/v1", Protocol::Openai);
+        let body = request_body(&openai, "s", &history, &[]);
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs[2]["role"], "tool");
+        assert_eq!(msgs[3]["content"][1]["image_url"]["url"], "data:image/png;base64,AAAA");
+
+        // A local text model gets the description only.
+        let local = Endpoint::new("l", "http://127.0.0.1:11434/v1", Protocol::Openai);
+        assert!(!local.takes_images());
+        let body = request_body(&local, "s", &history, &[]);
+        assert_eq!(body["messages"].as_array().unwrap().len(), 3);
+        assert!(!body.to_string().contains("AAAA"));
+        let told = Endpoint { images: Some(true), ..local };
+        assert!(request_body(&told, "s", &history, &[]).to_string().contains("AAAA"));
+    }
+
+    #[test]
     fn models_url_and_parse() {
         assert_eq!(models_url(&ep(Protocol::Anthropic, "https://api.anthropic.com/")), "https://api.anthropic.com/v1/models?limit=1000");
         assert_eq!(models_url(&ep(Protocol::Openai, "http://h/v1")), "http://h/v1/models");
@@ -597,7 +654,7 @@ mod tests {
         for p in [Protocol::Openai, Protocol::Anthropic] {
             let e = ep(p, "http://x/v1");
             assert!(request_body(&e, "s", &[Message::user_text("hi")], &[]).get("tools").is_none());
-            let spec = ToolSpec { name: "t", description: "d", schema: json!({"type":"object"}) };
+            let spec = ToolSpec { name: "t".into(), description: "d".into(), schema: json!({"type":"object"}) };
             assert_eq!(request_body(&e, "s", &[], &[spec])["tools"].as_array().unwrap().len(), 1);
         }
     }

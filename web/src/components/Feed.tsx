@@ -1,10 +1,11 @@
 import { useLayoutEffect, useRef } from "react";
-import type { Decision } from "../api/types";
+import type { Decision, ElicitAction } from "../api/types";
 import type { FeedItem, SubRow, ToolRow } from "../lib/feed";
 import { formatNumber } from "../lib/format";
 import { useT } from "../lib/settings";
 import { Markdown } from "./Markdown";
 import { PermissionCard } from "./PermissionCard";
+import { QuestionCard } from "./QuestionCard";
 import { InlineError } from "./Status";
 
 function ResultCell({ result }: { result?: { ok: boolean; summary: string } }) {
@@ -61,11 +62,12 @@ export function Feed(props: {
   items: FeedItem[];
   openRequestId: string | undefined;
   onDecide: (requestId: string, d: Decision) => Promise<void>;
+  onAnswer: (requestId: string, action: ElicitAction, content?: Record<string, unknown>) => Promise<void>;
   empty: string;
   /** Another client holds the session: permission buttons are disabled. */
   readOnly?: boolean;
 }) {
-  const { items, openRequestId, onDecide, empty, readOnly } = props;
+  const { items, openRequestId, onDecide, onAnswer, empty, readOnly } = props;
   const t = useT();
   const ref = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -122,6 +124,21 @@ export function Feed(props: {
                 onDecide={(d) => onDecide(it.requestId, d)}
               />
             );
+          case "question":
+            return (
+              <QuestionCard
+                key={it.key}
+                source={it.source}
+                message={it.message}
+                mode={it.mode}
+                schema={it.schema}
+                url={it.url}
+                action={it.action}
+                expired={it.expired}
+                readOnly={readOnly}
+                onAnswer={(action, content) => onAnswer(it.requestId, action, content)}
+              />
+            );
           case "endpoint":
             return (
               <p key={it.key} className="k note">
@@ -132,6 +149,18 @@ export function Feed(props: {
             return (
               <p key={it.key} className="k note">
                 {it.reason === "max_turns" ? t("sessions.maxTurns") : t("sessions.stoppedTurn")}
+              </p>
+            );
+          case "note":
+            return (
+              <p key={it.key} className="k note">
+                {it.text}
+              </p>
+            );
+          case "secret":
+            return (
+              <p key={it.key} className="k note">
+                {t("secrets.shownNote", { name: it.name })}
               </p>
             );
           case "error":

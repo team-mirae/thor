@@ -1,110 +1,128 @@
-//! The tools the agent can call: read, write, edit, glob, grep and bash.
-//! Paths are relative to the session's working directory.
+//! `fs.read`, `fs.write`, `fs.edit`, `fs.glob`, `fs.grep`. Paths are
+//! relative to the session's working directory. Reading is unconfined;
+//! writes are limited to the working directory and temp dirs.
 
-use crate::provider::ToolSpec;
+use crate::tool::{first_line, CallCx, Confined, Meta, Outcome, Source, Tool};
+use futures::future::BoxFuture;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
 
-/// What a tool call produced. `output` goes back to the model.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Outcome {
-    pub ok: bool,
-    pub summary: String,
-    pub output: String,
-}
-
-impl Outcome {
-    fn ok(summary: impl Into<String>, output: impl Into<String>) -> Self {
-        Self { ok: true, summary: summary.into(), output: output.into() }
-    }
-    fn err(msg: impl Into<String>) -> Self {
-        let msg = msg.into();
-        Self { ok: false, summary: first_line(&msg), output: msg }
-    }
-}
-
-fn first_line(s: &str) -> String {
-    let l = s.lines().next().unwrap_or_default();
-    if l.chars().count() > 120 {
-        format!("{}…", l.chars().take(119).collect::<String>())
-    } else {
-        l.to_owned()
-    }
-}
-
-/// Most bytes of tool output sent back to the model.
-pub const MODEL_OUTPUT_MAX: usize = 30_000;
 const READ_DEFAULT_LINES: usize = 2000;
 const LIST_MAX: usize = 500;
 const GREP_MAX: usize = 200;
-const BASH_DEFAULT_MS: u64 = 120_000;
-const BASH_MAX_MS: u64 = 600_000;
 
-pub fn specs() -> Vec<ToolSpec> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Read,
+    Write,
+    Edit,
+    Glob,
+    Grep,
+}
+
+pub struct Fs {
+    meta: Meta,
+    op: Op,
+}
+
+/// The five filesystem tools.
+pub fn tools() -> Vec<Arc<dyn Tool>> {
+    let t = |id: &str, op: Op, description: &str, schema: Value| -> Arc<dyn Tool> {
+        let sandbox = if matches!(op, Op::Write | Op::Edit) { Confined::Sandboxed } else { Confined::None };
+        Arc::new(Fs { meta: Meta::new(id, description, schema, Source::System).sandbox(sandbox), op })
+    };
     vec![
-        ToolSpec {
-            name: "read",
-            description: "Read a text file. Returns numbered lines. Use offset/limit for large files.",
-            schema: json!({"type":"object","properties":{
+        t(
+            "fs.read",
+            Op::Read,
+            "Read a text file. Returns numbered lines. Use offset/limit for large files.",
+            json!({"type":"object","properties":{
                 "path":{"type":"string","description":"File path, relative to the working directory or absolute"},
                 "offset":{"type":"integer","description":"First line to return, from 1"},
                 "limit":{"type":"integer","description":"Number of lines (default 2000)"}
             },"required":["path"]}),
-        },
-        ToolSpec {
-            name: "write",
-            description: "Create or overwrite a file with the given content. Creates parent directories.",
-            schema: json!({"type":"object","properties":{
+        ),
+        t(
+            "fs.write",
+            Op::Write,
+            "Create or overwrite a file with the given content. Creates parent directories.",
+            json!({"type":"object","properties":{
                 "path":{"type":"string"},"content":{"type":"string"}
             },"required":["path","content"]}),
-        },
-        ToolSpec {
-            name: "edit",
-            description: "Replace old_string with new_string in a file. old_string must occur exactly once unless replace_all is true.",
-            schema: json!({"type":"object","properties":{
+        ),
+        t(
+            "fs.edit",
+            Op::Edit,
+            "Replace old_string with new_string in a file. old_string must occur exactly once unless replace_all is true.",
+            json!({"type":"object","properties":{
                 "path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},
                 "replace_all":{"type":"boolean"}
             },"required":["path","old_string","new_string"]}),
-        },
-        ToolSpec {
-            name: "glob",
-            description: "List files matching a glob such as src/**/*.rs. Respects .gitignore.",
-            schema: json!({"type":"object","properties":{
+        ),
+        t(
+            "fs.glob",
+            Op::Glob,
+            "List files matching a glob such as src/**/*.rs. Respects .gitignore.",
+            json!({"type":"object","properties":{
                 "pattern":{"type":"string"},"path":{"type":"string","description":"Directory to search (default: working directory)"}
             },"required":["pattern"]}),
-        },
-        ToolSpec {
-            name: "grep",
-            description: "Search file contents with a regular expression. Returns path:line: text. Respects .gitignore.",
-            schema: json!({"type":"object","properties":{
+        ),
+        t(
+            "fs.grep",
+            Op::Grep,
+            "Search file contents with a regular expression. Returns path:line: text. Respects .gitignore.",
+            json!({"type":"object","properties":{
                 "pattern":{"type":"string","description":"Regular expression"},
                 "path":{"type":"string","description":"File or directory (default: working directory)"},
                 "glob":{"type":"string","description":"Only search files matching this glob, e.g. *.rs"}
             },"required":["pattern"]}),
-        },
-        ToolSpec {
-            name: "bash",
-            description: "Run a shell command in the working directory and return its output and exit code.",
-            schema: json!({"type":"object","properties":{
-                "command":{"type":"string"},
-                "timeout_ms":{"type":"integer","description":"Default 120000, max 600000"}
-            },"required":["command"]}),
-        },
+        ),
     ]
 }
 
-/// One-line description of a call, shown in tool rows.
-pub fn call_summary(tool: &str, input: &Value) -> String {
-    let s = if tool.starts_with(crate::mcp::PREFIX) {
-        crate::mcp::args_summary(input)
-    } else {
-        crate::permissions::subject(tool, input)
-    };
-    if s.is_empty() {
-        tool.to_owned()
-    } else {
-        first_line(&s)
+impl Tool for Fs {
+    fn meta(&self) -> &Meta {
+        &self.meta
+    }
+
+    fn subject(&self, input: &Value) -> String {
+        let key = if matches!(self.op, Op::Glob | Op::Grep) { "pattern" } else { "path" };
+        input[key].as_str().unwrap_or_default().to_owned()
+    }
+
+    fn call<'a>(&'a self, cx: &'a mut CallCx<'_>, input: Value) -> BoxFuture<'a, Outcome> {
+        Box::pin(async move {
+            let cwd = cx.cwd;
+            // `${secret:name}` in what is written becomes the value; the
+            // call itself (events, transcript) keeps the reference.
+            let mut input = input;
+            let key = match self.op {
+                Op::Write => Some("content"),
+                Op::Edit => Some("new_string"),
+                _ => None,
+            };
+            if let Some(key) = key
+                && let Some(text) = input[key].as_str()
+            {
+                match cx.secrets.fill(cx.session, text, &self.meta.id) {
+                    Ok(filled) => input[key] = Value::String(filled),
+                    Err(e) => return Outcome::err(e.to_string()),
+                }
+            }
+            let r = match self.op {
+                Op::Read => read(&input, cwd).await,
+                Op::Write => write(&input, cwd).await,
+                Op::Edit => edit(&input, cwd).await,
+                Op::Glob | Op::Grep => {
+                    let (op, cwd) = (self.op, cwd.to_owned());
+                    tokio::task::spawn_blocking(move || if op == Op::Glob { glob(&input, &cwd) } else { grep(&input, &cwd) })
+                        .await
+                        .unwrap_or_else(|e| Err(Outcome::err(e.to_string())))
+                }
+            };
+            r.unwrap_or_else(|e| e)
+        })
     }
 }
 
@@ -127,25 +145,6 @@ fn resolve(cwd: &Path, p: &str) -> PathBuf {
 
 fn str_arg<'a>(input: &'a Value, key: &str) -> Result<&'a str, Outcome> {
     input[key].as_str().ok_or_else(|| Outcome::err(format!("missing string argument `{key}`")))
-}
-
-pub async fn run(tool: &str, input: &Value, cwd: &Path) -> Outcome {
-    let r = match tool {
-        "read" => read(input, cwd).await,
-        "write" => write(input, cwd).await,
-        "edit" => edit(input, cwd).await,
-        "glob" | "grep" => {
-            let (tool, input, cwd) = (tool.to_owned(), input.clone(), cwd.to_owned());
-            tokio::task::spawn_blocking(move || if tool == "glob" { glob(&input, &cwd) } else { grep(&input, &cwd) })
-                .await
-                .unwrap_or_else(|e| Err(Outcome::err(e.to_string())))
-        }
-        "bash" => bash(input, cwd).await,
-        _ => Err(Outcome::err(format!("unknown tool `{tool}`"))),
-    };
-    let mut o = r.unwrap_or_else(|e| e);
-    o.output = crate::truncate(&o.output, MODEL_OUTPUT_MAX);
-    o
 }
 
 async fn read(input: &Value, cwd: &Path) -> Result<Outcome, Outcome> {
@@ -281,65 +280,26 @@ fn grep(input: &Value, cwd: &Path) -> Result<Outcome, Outcome> {
     ))
 }
 
-async fn bash(input: &Value, cwd: &Path) -> Result<Outcome, Outcome> {
-    let command = str_arg(input, "command")?;
-    let ms = input["timeout_ms"].as_u64().unwrap_or(BASH_DEFAULT_MS).clamp(1, BASH_MAX_MS);
-    let shell = if Path::new("/bin/bash").exists() { "/bin/bash" } else { "/bin/sh" };
-    let (program, args) = crate::sandbox::active().wrap(shell, command, cwd);
-    let child = tokio::process::Command::new(&program)
-        .args(&args)
-        .current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    let out = match tokio::time::timeout(Duration::from_millis(ms), child).await {
-        Err(_) => return Err(Outcome::err(format!("timed out after {} s", ms / 1000))),
-        Ok(Err(e)) => return Err(Outcome::err(format!("could not start {program}: {e}"))),
-        Ok(Ok(o)) => o,
-    };
-    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let err = String::from_utf8_lossy(&out.stderr);
-    if !err.is_empty() {
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(&err);
-    }
-    let code = out.status.code();
-    let summary = match code {
-        Some(c) => format!("exit {c}"),
-        None => "killed by signal".into(),
-    };
-    let body = if text.is_empty() { format!("({summary}, no output)") } else { format!("{text}\n({summary})") };
-    Ok(Outcome { ok: code == Some(0), summary, output: body })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::{call_tool, tmp_dir};
 
-    fn tmp() -> PathBuf {
-        let d = std::env::temp_dir().join(format!("thor-tools-{}-{}", std::process::id(), rand_suffix()));
-        std::fs::create_dir_all(d.join("src")).unwrap();
-        d
-    }
-
-    /// Unique per call: tests run in parallel and clock nanos can collide on macOS.
-    fn rand_suffix() -> usize {
-        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    async fn run(id: &str, input: Value, cwd: &Path) -> Outcome {
+        let tool = tools().into_iter().find(|t| t.meta().id == id).unwrap();
+        call_tool(tool.as_ref(), input, cwd).await
     }
 
     #[tokio::test]
     async fn write_read_edit_roundtrip() {
-        let d = tmp();
-        let w = run("write", &json!({"path":"src/a.rs","content":"fn a() {}\nfn b() {}\n"}), &d).await;
+        let d = tmp_dir("fs");
+        let w = run("fs.write", json!({"path":"src/a.rs","content":"fn a() {}\nfn b() {}\n"}), &d).await;
         assert!(w.ok, "{w:?}");
-        let r = run("read", &json!({"path":"src/a.rs","offset":2}), &d).await;
-        assert_eq!(r.output, "     2\tfn b() {}\n… showing lines 2–2 of 2\n");
-        let e = run("edit", &json!({"path":"src/a.rs","old_string":"fn","new_string":"pub fn"}), &d).await;
-        assert!(!e.ok && e.output.contains("occurs 2 times"));
-        let e = run("edit", &json!({"path":"src/a.rs","old_string":"fn","new_string":"pub fn","replace_all":true}), &d).await;
+        let r = run("fs.read", json!({"path":"src/a.rs","offset":2}), &d).await;
+        assert_eq!(r.text(), "     2\tfn b() {}\n… showing lines 2–2 of 2\n");
+        let e = run("fs.edit", json!({"path":"src/a.rs","old_string":"fn","new_string":"pub fn"}), &d).await;
+        assert!(!e.ok && e.text().contains("occurs 2 times"));
+        let e = run("fs.edit", json!({"path":"src/a.rs","old_string":"fn","new_string":"pub fn","replace_all":true}), &d).await;
         assert_eq!(e.summary, "2 replacements");
         assert_eq!(std::fs::read_to_string(d.join("src/a.rs")).unwrap(), "pub fn a() {}\npub fn b() {}\n");
         std::fs::remove_dir_all(d).ok();
@@ -347,27 +307,28 @@ mod tests {
 
     #[tokio::test]
     async fn glob_and_grep() {
-        let d = tmp();
+        let d = tmp_dir("fs");
+        std::fs::create_dir_all(d.join("src")).unwrap();
         std::fs::write(d.join("src/x.rs"), "// TODO one\nok\n").unwrap();
         std::fs::write(d.join("notes.md"), "TODO two\n").unwrap();
-        let g = run("glob", &json!({"pattern":"**/*.rs"}), &d).await;
-        assert_eq!(g.output, "src/x.rs");
-        let g = run("grep", &json!({"pattern":"TODO"}), &d).await;
+        let g = run("fs.glob", json!({"pattern":"**/*.rs"}), &d).await;
+        assert_eq!(g.text(), "src/x.rs");
+        let g = run("fs.grep", json!({"pattern":"TODO"}), &d).await;
         assert_eq!(g.summary, "2 matches in 2 files");
-        let g = run("grep", &json!({"pattern":"TODO","glob":"*.rs"}), &d).await;
-        assert_eq!(g.output, "src/x.rs:1: // TODO one");
+        let g = run("fs.grep", json!({"pattern":"TODO","glob":"*.rs"}), &d).await;
+        assert_eq!(g.text(), "src/x.rs:1: // TODO one");
         std::fs::remove_dir_all(d).ok();
     }
 
-    #[tokio::test]
-    async fn bash_reports_exit_and_timeout() {
-        let d = tmp();
-        let b = run("bash", &json!({"command":"echo hi; echo oops >&2; exit 3"}), &d).await;
-        assert!(!b.ok);
-        assert_eq!(b.summary, "exit 3");
-        assert_eq!(b.output, "hi\noops\n\n(exit 3)");
-        let b = run("bash", &json!({"command":"sleep 5","timeout_ms":100}), &d).await;
-        assert!(b.summary.starts_with("timed out"));
-        std::fs::remove_dir_all(d).ok();
+    #[test]
+    fn subjects_are_paths_and_patterns() {
+        let all = tools();
+        let get = |id: &str| all.iter().find(|t| t.meta().id == id).unwrap();
+        assert_eq!(get("fs.write").subject(&json!({"path": "a.rs", "content": "x"})), "a.rs");
+        assert_eq!(get("fs.grep").subject(&json!({"pattern": "TODO", "path": "src"})), "TODO");
+        assert_eq!(get("fs.write").always("src/main.rs"), "src/main.rs");
+        assert_eq!(get("fs.write").always(""), "*");
+        assert_eq!(get("fs.read").meta().name, "fs_read");
+        assert_eq!(get("fs.write").meta().sandbox, Confined::Sandboxed);
     }
 }

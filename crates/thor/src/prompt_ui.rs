@@ -72,6 +72,16 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "Show the endpoint, model, where the API key comes from, directory, session, tokens, compaction, sandbox, permissions and MCP servers.",
     ),
     (
+        "tools",
+        "",
+        "List every tool the agent has, from every source (system, skills, MCP, courier, secrets, subagents): its id, network need, sandbox, state, where it was defined and the permission rule that applies.",
+    ),
+    (
+        "secret",
+        "[show|set|delete|keep NAME]",
+        "List this session's secrets: names, lengths and uses, never values. /secret show NAME puts one on screen until you press enter, /secret set NAME takes a value typed masked (the way to hand the agent a real key), /secret delete NAME removes one, /secret keep NAME ENDPOINT saves one as that endpoint's API key. The model uses secrets by name and never sees a value.",
+    ),
+    (
         "help",
         "",
         "Explain every command and key, printed into the conversation.",
@@ -156,6 +166,29 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Commands that come and go with the session: the prompts MCP servers
+/// offer, as `server:prompt`. Name, arguments, what it does.
+static EXTRA: std::sync::Mutex<Vec<(String, String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Set the session's extra commands (see [`EXTRA`]).
+pub fn set_extra_commands(commands: Vec<(String, String, String)>) {
+    *EXTRA.lock().unwrap_or_else(|e| e.into_inner()) = commands;
+}
+
+/// The command at `index` of the menu: the built-in ones, then the extras.
+pub fn command_at(index: usize) -> (String, String, String) {
+    match COMMANDS.get(index) {
+        Some((n, a, d)) => (n.to_string(), a.to_string(), d.to_string()),
+        None => EXTRA.lock().unwrap_or_else(|e| e.into_inner()).get(index - COMMANDS.len()).cloned().unwrap_or_default(),
+    }
+}
+
+fn command_names() -> Vec<String> {
+    let mut names: Vec<String> = COMMANDS.iter().map(|(n, _, _)| n.to_string()).collect();
+    names.extend(EXTRA.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(n, _, _)| n.clone()));
+    names
+}
+
 /// Other names commands answer to, besides the ones in [`COMMANDS`].
 const ALIASES: &[&str] = &["model", "provider", "endpoint", "exit", "q", "login", "key"];
 
@@ -165,7 +198,7 @@ const ALIASES: &[&str] = &["model", "provider", "endpoint", "exit", "q", "login"
 pub fn command(line: &str) -> Option<&str> {
     let rest = line.trim().strip_prefix('/')?;
     let word = rest.split(char::is_whitespace).next().unwrap_or("");
-    let known = COMMANDS.iter().any(|(n, _, _)| *n == word) || ALIASES.contains(&word);
+    let known = command_names().iter().any(|n| n == word) || ALIASES.contains(&word);
     (known || rest.is_empty()).then_some(rest)
 }
 
@@ -176,14 +209,7 @@ pub fn matches(buf: &str) -> Option<Vec<usize>> {
     if typed.contains(char::is_whitespace) {
         return None;
     }
-    Some(
-        COMMANDS
-            .iter()
-            .enumerate()
-            .filter(|(_, (n, _, _))| n.starts_with(typed))
-            .map(|(i, _)| i)
-            .collect(),
-    )
+    Some(command_names().iter().enumerate().filter(|(_, n)| n.starts_with(typed)).map(|(i, _)| i).collect())
 }
 
 /// A submitted line. `command` says its leading `/` was typed as a key, so
@@ -604,7 +630,7 @@ impl<'h> Prompt<'h> {
             }
             KeyCode::Tab => match self.menu() {
                 Some(m) => {
-                    self.buf = format!("/{} ", COMMANDS[m[self.sel.min(m.len() - 1)]].0);
+                    self.buf = format!("/{} ", command_at(m[self.sel.min(m.len() - 1)]).0);
                     self.cur = self.buf.len();
                     self.anchor = None;
                     self.edited()
@@ -612,7 +638,17 @@ impl<'h> Prompt<'h> {
                 None => Step::Ignored,
             },
             KeyCode::Enter => match self.menu() {
-                Some(m) => Step::Submit(Line::typed(format!("/{}", COMMANDS[m[self.sel.min(m.len() - 1)]].0))),
+                Some(m) => {
+                    let (name, args, _) = command_at(m[self.sel.min(m.len() - 1)]);
+                    // A command that needs arguments is completed, not run.
+                    if args.starts_with('<') && self.buf.trim_end() != format!("/{name}") {
+                        self.buf = format!("/{name} ");
+                        self.cur = self.buf.len();
+                        self.anchor = None;
+                        return self.edited();
+                    }
+                    Step::Submit(Line::typed(format!("/{name}")))
+                }
                 None => Step::Submit(Line { text: std::mem::take(&mut self.buf), command: self.slash }),
             },
             // A recalled command keeps stepping through history.
@@ -760,14 +796,14 @@ pub fn menu_rows(p: Painter, buf: &str, sel: usize, cols: usize) -> Vec<String> 
         .iter()
         .enumerate()
         .map(|(i, &c)| {
-            let (name, args, desc) = COMMANDS[c];
+            let (name, args, desc) = command_at(c);
             let label = if args.is_empty() {
                 format!("/{name}")
             } else {
                 format!("/{name} {args}")
             };
             let label = format!("{label:<LABEL_W$}");
-            let desc = cut(first_sentence(desc), cols.saturating_sub(LABEL_W + 4));
+            let desc = cut(first_sentence(&desc), cols.saturating_sub(LABEL_W + 4));
             if i == sel {
                 format!("{} {}  {}", p.red("›"), p.bold(&label), desc)
             } else {
@@ -900,6 +936,10 @@ pub enum State {
     Tool(String),
     /// A permission question is waiting for an answer.
     Asking(String),
+    /// A tool (an MCP server, say) has a question for the user.
+    Question(String),
+    /// A secret's value is on the screen until the user hides it.
+    Showing(String),
     /// The history is being summarised.
     Compacting,
     /// Another client claimed the session (`claimed by … at …`).
@@ -923,6 +963,8 @@ impl State {
                 format!("WAITING FOR YOU - allow {t}? a once · A always · d deny"),
                 Tone::Bad,
             ),
+            State::Question(who) => (format!("WAITING FOR YOU - {who} has a question · answer in the box"), Tone::Bad),
+            State::Showing(name) => (format!("WAITING FOR YOU - secret {name} is on screen · enter hides it"), Tone::Bad),
             State::Compacting => (
                 "WORKING - compacting the history · ctrl-c aborts".to_owned(),
                 Tone::Busy,
@@ -940,6 +982,8 @@ impl State {
         match self {
             State::Ready => "MESSAGE".into(),
             State::Asking(_) => "ANSWER HERE - a ALLOW ONCE · A ALWAYS ALLOW · d DENY".into(),
+            State::Question(_) => "ANSWER HERE - TYPE IT AND PRESS ENTER".into(),
+            State::Showing(_) => "SECRET ON SCREEN - ENTER HIDES IT".into(),
             State::CutOff(by) => format!("CUT OFF - {by} · {}", crate::holding::WAY_BACK),
             _ => "MESSAGE - LOCKED WHILE THE AGENT WORKS".into(),
         }

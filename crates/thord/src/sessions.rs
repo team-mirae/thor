@@ -19,7 +19,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use thor_core::agent::{Agent, Ask, Host};
+use thor_core::agent::{Agent, Ask, Elicit, Elicited, Host};
 use thor_core::events::{Decision, Event, EventKind};
 use thor_core::lease::{Holder, Lease, LeaseState, Watch};
 use thor_core::store::{self as files, Interface, Saved, Stamp, StoreError};
@@ -87,6 +87,8 @@ pub struct Session {
     pub agent: tokio::sync::Mutex<Agent>,
     task: Mutex<Option<tokio::task::AbortHandle>>,
     pending: Mutex<HashMap<String, oneshot::Sender<Decision>>>,
+    /// Questions tools have for the user, waiting for a client's answer.
+    questions: Mutex<HashMap<String, oneshot::Sender<Elicited>>>,
     /// A turn (or compaction) runs inside this thord.
     running_here: AtomicBool,
     /// The session's files as thord last wrote or read them.
@@ -114,6 +116,7 @@ impl Session {
             agent: tokio::sync::Mutex::new(agent),
             task: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
+            questions: Mutex::new(HashMap::new()),
             running_here: AtomicBool::new(false),
             stamp: Mutex::new(stamp),
             hold: Mutex::new(None),
@@ -248,6 +251,7 @@ impl Session {
             h.abort();
         }
         self.pending.lock().unwrap().clear();
+        self.questions.lock().unwrap().clear();
         if self.running_here.load(Ordering::SeqCst) {
             // Waits for the aborted turn to let go of the agent.
             self.agent.lock().await.repair();
@@ -337,8 +341,12 @@ impl Session {
                 EventKind::UserMessage { text } if m.title.is_empty() => {
                     m.title = files::title_from(text)
                 }
-                EventKind::PermissionRequest { .. } => m.state = State::Waiting,
-                EventKind::PermissionDecision { .. } => m.state = State::Running,
+                EventKind::PermissionRequest { .. } | EventKind::Elicitation { .. } => {
+                    m.state = State::Waiting
+                }
+                EventKind::PermissionDecision { .. } | EventKind::ElicitationResult { .. } => {
+                    m.state = State::Running
+                }
                 EventKind::Usage {
                     input_tokens,
                     output_tokens,
@@ -417,14 +425,23 @@ impl Session {
         }
     }
 
+    /// Answer a tool's open question. False if there is none by that id.
+    pub fn answer(&self, request_id: &str, a: Elicited) -> bool {
+        match self.questions.lock().unwrap().remove(request_id) {
+            Some(tx) => tx.send(a).is_ok(),
+            None => false,
+        }
+    }
+
     /// Stop the turn running here, if any. Open permission requests are
-    /// denied. The caller holds the session ([`Session::take`]).
+    /// denied and open questions cancelled. The caller holds the session ([`Session::take`]).
     pub async fn stop(self: &Arc<Self>) {
         let handle = self.task.lock().unwrap().take();
         if let Some(h) = handle {
             h.abort();
         }
         self.pending.lock().unwrap().clear();
+        self.questions.lock().unwrap().clear();
         if matches!(self.state(), State::Running | State::Waiting) {
             self.emit(EventKind::TurnDone {
                 stop_reason: thor_core::events::StopReason::Stopped,
@@ -452,6 +469,19 @@ impl Host for SessionHost {
         let (tx, rx) = oneshot::channel();
         self.0.pending.lock().unwrap().insert(ask.request_id, tx);
         Box::pin(async move { rx.await.unwrap_or(Decision::Deny) })
+    }
+
+    fn elicit(&mut self, question: Elicit) -> BoxFuture<'_, Elicited> {
+        let (tx, rx) = oneshot::channel();
+        self.0.questions.lock().unwrap().insert(question.request_id, tx);
+        Box::pin(async move { rx.await.unwrap_or_else(|_| Elicited::cancel()) })
+    }
+
+    /// The value is not sent anywhere from here: the `secret_shown` event
+    /// tells the session's holder, whose client fetches it for its own
+    /// screen (`GET /api/sessions/:id/secrets/:name`).
+    fn reveal(&mut self, _secret: thor_core::tool::secret::Reveal) -> BoxFuture<'_, bool> {
+        Box::pin(async { true })
     }
 }
 

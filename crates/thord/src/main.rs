@@ -19,6 +19,8 @@ use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use thor_core::tool::courier::inbound::Listeners;
+use thor_core::tool::secret::{Kept, SecretError, Vault};
 use thor_core::agent::Agent;
 use thor_core::config::Config;
 use thor_core::events::{Decision, EventKind};
@@ -72,6 +74,11 @@ struct App {
     /// MCP servers started once at startup and shared by every session.
     mcp: Arc<McpClients>,
     store: Store,
+    /// Session secrets, kept beside the sessions.
+    secrets: Vault,
+    /// Courier's open ports. They belong to sessions, not to whoever holds
+    /// them, so they keep listening when another device claims one.
+    listeners: Listeners,
     ready: AtomicBool,
     selftest: RwLock<(Vec<Probe>, Option<String>)>,
     unix: String,
@@ -93,6 +100,9 @@ impl App {
         let mut agent = Agent::new(self.http.clone(), ep, cwd.to_path_buf(), self.rules.clone());
         agent.mcp = shared_mcp(&self.mcp);
         agent.compaction = cfg.compaction;
+        agent.secrets = self.secrets.clone();
+        agent.courier = cfg.courier.clone();
+        agent.listeners = Some(self.listeners.clone());
         Some(agent)
     }
 }
@@ -119,7 +129,7 @@ fn print_mcp(clients: &McpClients) {
             Some(e) => eprintln!("  mcp       {} · error: {e}", s.name),
         }
     }
-    for w in &clients.warnings {
+    for w in &clients.warnings() {
         eprintln!("thord: mcp: {w}");
     }
 }
@@ -152,17 +162,24 @@ async fn main() -> anyhow::Result<()> {
     // The session store shared with `thor` and `thor acp`.
     let files = thor_core::store::Store::open_default()?;
     let dir = files.dir().to_path_buf();
+    let secrets = Vault::open(&dir);
+    secrets.sweep();
+    let listeners = Listeners::new();
     // Builds agents for sessions found in the store, now and on re-scans.
     let web_root = cfg.daemon.web_root.clone();
     let cfg = Arc::new(RwLock::new(cfg));
     let factory: Factory = {
-        let (cfg, http, rules, mcp) = (cfg.clone(), http.clone(), rules.clone(), mcp.clone());
+        let (cfg, http, rules, mcp, secrets, listeners) =
+            (cfg.clone(), http.clone(), rules.clone(), mcp.clone(), secrets.clone(), listeners.clone());
         Box::new(move |name: &str, cwd: &Path| -> Option<Agent> {
             let cfg = cfg.read().unwrap_or_else(|e| e.into_inner());
             let ep = cfg.endpoint(name).ok()?.clone();
             let mut agent = Agent::new(http.clone(), ep, cwd.to_path_buf(), rules.clone());
             agent.mcp = shared_mcp(&mcp);
             agent.compaction = cfg.compaction;
+            agent.secrets = secrets.clone();
+            agent.courier = cfg.courier.clone();
+            agent.listeners = Some(listeners.clone());
             Some(agent)
         })
     };
@@ -176,6 +193,8 @@ async fn main() -> anyhow::Result<()> {
         rules: rules.clone(),
         mcp,
         store,
+        secrets,
+        listeners,
         ready: AtomicBool::new(false),
         selftest: RwLock::new((Vec::new(), None)),
         unix: socket.display().to_string(),
@@ -319,6 +338,10 @@ fn router(app: Shared, web_root: Option<String>) -> Router {
         .route("/sessions/{id}/messages", post(post_message))
         .route("/sessions/{id}/endpoint", post(set_endpoint))
         .route("/sessions/{id}/permissions/{request_id}", post(decide))
+        .route("/sessions/{id}/questions/{request_id}", post(answer))
+        .route("/sessions/{id}/secrets", get(list_secrets))
+        .route("/sessions/{id}/courier", get(courier_status))
+        .route("/sessions/{id}/secrets/{name}", get(show_secret).put(put_secret).delete(delete_secret))
         .route("/sessions/{id}/stop", post(stop))
         .route("/sessions/{id}/compact", post(compact))
         .route("/sessions/{id}/events", get(events))
@@ -716,6 +739,116 @@ async fn decide(
     }
 }
 
+#[derive(Deserialize)]
+struct AnswerBody {
+    action: thor_core::events::ElicitAction,
+    /// The fields of an accepted form.
+    #[serde(default)]
+    content: Option<serde_json::Value>,
+}
+
+/// Answer a question a tool put to the user (an `elicitation` event).
+async fn answer(
+    AxState(app): AxState<Shared>,
+    headers: HeaderMap,
+    UrlPath((id, request_id)): UrlPath<(String, String)>,
+    Json(body): Json<AnswerBody>,
+) -> Response {
+    use thor_core::events::ElicitAction;
+    let s = match held(&app, &id, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if body.content.as_ref().is_some_and(|c| !c.is_object()) {
+        return err(StatusCode::BAD_REQUEST, "`content` must be an object of field values".to_owned());
+    }
+    // Fields go along only with an accepted answer.
+    let content = if body.action == ElicitAction::Accept { body.content } else { None };
+    if s.answer(&request_id, thor_core::agent::Elicited { action: body.action, content }) {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        err(StatusCode::NOT_FOUND, format!("no open question `{request_id}`"))
+    }
+}
+
+/// The ports courier listens on for the session, and what waits there.
+async fn courier_status(AxState(app): AxState<Shared>, UrlPath(id): UrlPath<String>) -> Response {
+    if let Err(r) = find(&app, &id) {
+        return r;
+    }
+    Json(json!({ "reading": app.listeners.reading(&id), "listeners": app.listeners.status(&id) })).into_response()
+}
+
+/// The session's secrets: names, lengths and uses, never values.
+async fn list_secrets(AxState(app): AxState<Shared>, UrlPath(id): UrlPath<String>) -> Response {
+    if let Err(r) = find(&app, &id) {
+        return r;
+    }
+    let kept = match app.secrets.kept() {
+        Kept::Keychain => "keychain",
+        Kept::Memory => "memory",
+    };
+    Json(json!({ "kept": kept, "secrets": app.secrets.list(&id) })).into_response()
+}
+
+/// A secret's value, for the screen of the session's holder only.
+async fn show_secret(
+    AxState(app): AxState<Shared>,
+    headers: HeaderMap,
+    UrlPath((id, name)): UrlPath<(String, String)>,
+) -> Response {
+    if let Err(r) = held(&app, &id, &headers) {
+        return r;
+    }
+    match app.secrets.reveal(&id, &name) {
+        Some(value) => {
+            let mut r = Json(json!({ "name": name, "value": value })).into_response();
+            r.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+            r
+        }
+        None => err(StatusCode::NOT_FOUND, format!("no secret `{name}` in this session")),
+    }
+}
+
+#[derive(Deserialize)]
+struct SecretBody {
+    value: String,
+}
+
+/// Set a secret the user typed (the way to hand the agent a real key).
+async fn put_secret(
+    AxState(app): AxState<Shared>,
+    headers: HeaderMap,
+    UrlPath((id, name)): UrlPath<(String, String)>,
+    Json(body): Json<SecretBody>,
+) -> Response {
+    if let Err(r) = held(&app, &id, &headers) {
+        return r;
+    }
+    match app.secrets.set(&id, &name, &body.value, thor_core::tool::secret::Origin::User, true) {
+        Ok(info) => Json(info).into_response(),
+        Err(e @ (SecretError::BadName(_) | SecretError::Empty | SecretError::TooLong)) => {
+            err(StatusCode::BAD_REQUEST, e.to_string())
+        }
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn delete_secret(
+    AxState(app): AxState<Shared>,
+    headers: HeaderMap,
+    UrlPath((id, name)): UrlPath<(String, String)>,
+) -> Response {
+    if let Err(r) = held(&app, &id, &headers) {
+        return r;
+    }
+    match app.secrets.delete(&id, &name) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => err(StatusCode::NOT_FOUND, format!("no secret `{name}` in this session")),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
 /// Compact the session's history now. Runs like a turn: `202`, then a
 /// `compacted` event and the session back to `idle` (or `error`).
 async fn compact(
@@ -935,16 +1068,16 @@ mod tests {
             let rules = Rules::new(thor_core::permissions::default_rules(), None).unwrap();
             let files = thor_core::store::Store::open(dir.join("sessions")).unwrap();
             let cfg = Arc::new(RwLock::new(cfg));
+            let secrets = Vault::with_key(dir.join("sessions"), [7; 32]);
+            let listeners = Listeners::new();
             let factory: Factory = {
-                let (cfg, http, rules) = (cfg.clone(), http.clone(), rules.clone());
+                let (cfg, http, rules, secrets, listeners2) = (cfg.clone(), http.clone(), rules.clone(), secrets.clone(), listeners.clone());
                 Box::new(move |name: &str, cwd: &Path| {
                     let ep = cfg.read().unwrap().endpoint(name).ok()?.clone();
-                    Some(Agent::new(
-                        http.clone(),
-                        ep,
-                        cwd.to_path_buf(),
-                        rules.clone(),
-                    ))
+                    let mut agent = Agent::new(http.clone(), ep, cwd.to_path_buf(), rules.clone());
+                    agent.secrets = secrets.clone();
+                    agent.listeners = Some(listeners2.clone());
+                    Some(agent)
                 })
             };
             let (store, _) = Store::open(files, factory);
@@ -955,6 +1088,8 @@ mod tests {
                 rules,
                 mcp: Arc::new(McpClients::default()),
                 store,
+                secrets,
+                listeners,
                 ready: AtomicBool::new(true),
                 selftest: RwLock::new((Vec::new(), None)),
                 unix: String::new(),
@@ -1036,6 +1171,115 @@ mod tests {
 
     fn holder_changed(client: &'static str) -> impl Fn(&serde_json::Value) -> bool {
         move |v| v["type"] == "holder_changed" && v["holder"]["client"] == client
+    }
+
+    #[tokio::test]
+    async fn a_question_is_answered_once_by_its_holder() {
+        use thor_core::agent::{Elicit, ElicitMode, Host};
+        use thor_core::events::ElicitAction;
+        let srv = Server::start("questions", "http://127.0.0.1:9/v1").await;
+        let cwd = srv.dir.display().to_string();
+        let (_, s) = srv
+            .call("tab-a", "POST", "/api/sessions", Some(json!({"cwd": cwd})))
+            .await;
+        let id = s["id"].as_str().unwrap().to_owned();
+        let path = format!("/api/sessions/{id}/questions/e1");
+
+        // A tool asks; the turn waits on the answer.
+        let mut host = SessionHost(srv.app.store.get(&id).unwrap());
+        let asked = tokio::spawn(async move {
+            host.elicit(Elicit {
+                request_id: "e1".into(),
+                call_id: "c1".into(),
+                source: "mcp github".into(),
+                message: "Which repo?".into(),
+                mode: ElicitMode::Form { schema: json!({"type": "object"}) },
+            })
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let accept = json!({"action": "accept", "content": {"repo": "thor"}});
+        let (code, _) = srv.call("tab-b", "POST", &path, Some(accept.clone())).await;
+        assert_eq!(code, 409, "only the holder answers");
+        let (code, _) = srv
+            .call("tab-a", "POST", &path, Some(json!({"action": "accept", "content": [1]})))
+            .await;
+        assert_eq!(code, 400);
+        let (code, _) = srv.call("tab-a", "POST", &path, Some(accept.clone())).await;
+        assert_eq!(code, 204);
+        let got = asked.await.unwrap();
+        assert_eq!(got.action, ElicitAction::Accept);
+        assert_eq!(got.content, Some(json!({"repo": "thor"})));
+
+        // Answered: the question is gone.
+        let (code, e) = srv.call("tab-a", "POST", &path, Some(accept)).await;
+        assert_eq!(code, 404, "{e}");
+    }
+
+    #[tokio::test]
+    async fn secrets_are_listed_for_all_and_shown_to_the_holder_only() {
+        let srv = Server::start("secrets", "http://127.0.0.1:9/v1").await;
+        let cwd = srv.dir.display().to_string();
+        let (_, s) = srv.call("tab-a", "POST", "/api/sessions", Some(json!({"cwd": cwd}))).await;
+        let id = s["id"].as_str().unwrap().to_owned();
+        let at = |name: &str| format!("/api/sessions/{id}/secrets/{name}");
+
+        let (code, info) = srv.call("tab-a", "PUT", &at("db"), Some(json!({"value": "s3cr3t-value-123"}))).await;
+        assert_eq!(code, 200, "{info}");
+        assert_eq!((info["name"].as_str(), info["length"].as_u64(), info["by"].as_str()), (Some("db"), Some(16), Some("user")), "{info}");
+        let (code, e) = srv.call("tab-a", "PUT", &at("not a name"), Some(json!({"value": "x"}))).await;
+        assert_eq!(code, 400, "{e}");
+
+        // Anyone viewing sees names and metadata, never a value.
+        let (code, list) = srv.call("tab-b", "GET", &format!("/api/sessions/{id}/secrets"), None).await;
+        assert_eq!(code, 200);
+        assert_eq!(list["secrets"].as_array().unwrap().len(), 1);
+        assert!(!list.to_string().contains("s3cr3t-value-123"), "{list}");
+
+        // The value goes to the holder's screen only.
+        let (code, v) = srv.call("tab-a", "GET", &at("db"), None).await;
+        assert_eq!((code, v["value"].as_str()), (200, Some("s3cr3t-value-123")));
+        for (method, body) in [("GET", None), ("PUT", Some(json!({"value": "other"}))), ("DELETE", None)] {
+            let (code, _) = srv.call("tab-b", method, &at("db"), body).await;
+            assert_eq!(code, 409, "{method} from a client that does not hold the session");
+        }
+        assert_eq!(srv.call("tab-a", "GET", &at("nope"), None).await.0, 404);
+
+        assert_eq!(srv.call("tab-a", "DELETE", &at("db"), None).await.0, 204);
+        assert_eq!(srv.call("tab-a", "DELETE", &at("db"), None).await.0, 404);
+        let (_, list) = srv.call("tab-a", "GET", &format!("/api/sessions/{id}/secrets"), None).await;
+        assert_eq!(list["secrets"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn courier_ports_outlive_whoever_holds_the_session() {
+        use thor_core::tool::courier::{manifest::Listen, Keys};
+        let srv = Server::start("courier", "http://127.0.0.1:9/v1").await;
+        let cwd = srv.dir.display().to_string();
+        let (_, s) = srv.call("tab-a", "POST", "/api/sessions", Some(json!({"cwd": cwd}))).await;
+        let id = s["id"].as_str().unwrap().to_owned();
+        let at = format!("/api/sessions/{id}/courier");
+        assert_eq!(srv.call("tab-a", "GET", &at, None).await.1["reading"], "OFF");
+
+        let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+        let spec = Listen { port, bind: "127.0.0.1".into(), paths: vec![], verify: None, max_body: "1MB".into() };
+        srv.app.listeners.open(&id, spec, &Keys::default()).await.unwrap();
+        // Another device takes the session; the port stays open and still queues for it.
+        assert_eq!(srv.call("tab-b", "POST", &format!("/api/sessions/{id}/claim"), None).await.0, 200);
+        let http = srv.http.clone();
+        tokio::spawn(async move { http.post(format!("http://127.0.0.1:{port}/hook")).body("ping").send().await });
+        for _ in 0..100 {
+            if srv.app.listeners.status(&id)[0].waiting == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let (code, st) = srv.call("tab-b", "GET", &at, None).await;
+        assert_eq!(code, 200);
+        assert_eq!(st["reading"], format!("LISTENING :{port} (loopback) · 1 waiting"));
+        assert_eq!((st["listeners"][0]["received"].as_u64(), st["listeners"][0]["loopback"].as_bool()), (Some(1), Some(true)));
+        assert_eq!(srv.app.listeners.inbox(&id, std::time::Duration::ZERO).await[0].body, "ping");
     }
 
     #[tokio::test]

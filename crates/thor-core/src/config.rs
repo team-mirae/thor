@@ -68,6 +68,12 @@ pub struct Endpoint {
     /// `service_tier: "fast"`). Only sent where [`Endpoint::fast_supported`].
     #[serde(default)]
     pub fast: bool,
+    /// Whether the model takes images (a tool's screenshot, a picture from
+    /// an MCP server). Default: yes for Anthropic, OpenAI and OpenRouter,
+    /// no for other OpenAI-compatible servers. Images a model cannot take
+    /// are described in text instead.
+    #[serde(default)]
+    pub images: Option<bool>,
 }
 
 /// Anthropic models that offer fast mode.
@@ -92,6 +98,7 @@ impl Endpoint {
             context_window: None,
             effort: None,
             fast: false,
+            images: None,
         }
     }
 
@@ -124,6 +131,14 @@ impl Endpoint {
             Protocol::Anthropic => ANTHROPIC_FAST.iter().any(|m| self.model().starts_with(m)),
             Protocol::Openai => self.host() == "api.openai.com",
         }
+    }
+
+    /// Whether images are sent to this endpoint's model.
+    pub fn takes_images(&self) -> bool {
+        self.images.unwrap_or(match self.protocol {
+            Protocol::Anthropic => true,
+            Protocol::Openai => matches!(self.host().as_str(), "api.openai.com" | "openrouter.ai"),
+        })
     }
 
     /// Whether fast mode is requested and sent.
@@ -234,6 +249,11 @@ pub struct Config {
     /// `url`, `headers`). See [`crate::mcp`].
     #[serde(default)]
     pub mcp_servers: std::collections::BTreeMap<String, crate::mcp::ServerConfig>,
+    /// What courier may do: `[courier.service.<name>]` routes, `hosts` for
+    /// ad-hoc requests and `[[courier.listen]]` ports. See
+    /// [`crate::tool::courier`].
+    #[serde(default)]
+    pub courier: crate::tool::courier::Manifest,
     /// How old history is condensed when the context fills up:
     /// `summary` (default), `truncate` or `off`.
     #[serde(default)]
@@ -282,6 +302,7 @@ impl Config {
         if self.endpoints.is_empty() {
             return Err(ConfigError::NoEndpoints);
         }
+        self.courier.check().map_err(|e| ConfigError::Parse(format!("[courier] {e}")))?;
         let mut seen = HashSet::new();
         for ep in &self.endpoints {
             if ep.name.trim().is_empty() {
@@ -621,6 +642,21 @@ name = "proxy-test"
 base_url = "https://proxy-test.example.com/v1"
 protocol = "openai"
 "#;
+
+    #[test]
+    fn courier_table() {
+        let c = Config::from_toml(&format!(
+            "{SAMPLE}\n[courier]\nhosts = [\"staging.example.com\"]\n[courier.service.gh]\nbase = \"https://api.github.com\"\n\
+             [[courier.service.gh.route]]\nid = \"user\"\npath = \"/user\"\n[[courier.listen]]\nport = 8787\n"
+        ))
+        .unwrap();
+        assert_eq!(c.courier.hosts, ["staging.example.com"]);
+        assert_eq!(c.courier.services["gh"].routes[0].id, "user");
+        assert_eq!(c.courier.listen[0].port, 8787);
+        assert!(Config::from_toml(SAMPLE).unwrap().courier.is_empty());
+        let bad = Config::from_toml(&format!("{SAMPLE}\n[courier.service.x]\nbase = \"ftp://x\"\n")).unwrap_err();
+        assert!(bad.to_string().contains("[courier] service `x`"), "{bad}");
+    }
 
     #[test]
     fn mcp_servers_table() {

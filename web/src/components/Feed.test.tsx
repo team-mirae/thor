@@ -25,7 +25,7 @@ describe("Feed", () => {
     act(() => {
       root.render(
         <SettingsProvider>
-          <Feed items={items} openRequestId={undefined} onDecide={() => Promise.resolve()} empty="empty" />
+          <Feed items={items} openRequestId={undefined} onDecide={() => Promise.resolve()} onAnswer={() => Promise.resolve()} empty="empty" />
         </SettingsProvider>,
       );
     });

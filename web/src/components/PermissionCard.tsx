@@ -50,7 +50,8 @@ export function PermissionCard(props: PermissionCardProps) {
     return () => window.removeEventListener("keydown", onKey);
   });
 
-  const title = tool === "bash" ? t("perm.runCommand") : t("perm.useTool", { tool });
+  const shell = tool === "bash" || tool.startsWith("shell.");
+  const title = shell ? t("perm.runCommand") : t("perm.useTool", { tool });
   const ruleText = rule ? t("perm.rule", { rule }) : t("perm.noRule");
   const done = decision
     ? decision === "allow_once"

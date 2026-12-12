@@ -184,12 +184,10 @@ pub fn events_from_history(history: &[Message]) -> Vec<EventKind> {
                 (Role::Assistant, Block::Text { text }) => {
                     out.push(EventKind::TextDelta { text: text.clone() })
                 }
-                (_, Block::ToolUse { id, name, input }) => out.push(EventKind::ToolCall {
-                    call_id: id.clone(),
-                    tool: name.clone(),
-                    summary: crate::tools::call_summary(name, input),
-                    input: input.clone(),
-                }),
+                (_, Block::ToolUse { id, name, input }) => {
+                    let (tool, summary) = crate::tool::replay(name, input);
+                    out.push(EventKind::ToolCall { call_id: id.clone(), tool, summary, input: input.clone() })
+                }
                 (
                     _,
                     Block::ToolResult {
@@ -207,6 +205,8 @@ pub fn events_from_history(history: &[Message]) -> Vec<EventKind> {
                     },
                     output: crate::truncate(content, crate::agent::EVENT_OUTPUT_MAX),
                 }),
+                // Images ride along with a result that already describes them.
+                (_, Block::Image { .. }) => {}
             }
         }
     }

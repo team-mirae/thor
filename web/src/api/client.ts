@@ -2,10 +2,13 @@ import { clientId } from "../lib/client";
 import type {
   ClaimResult,
   Decision,
+  ElicitAction,
   Endpoint,
   EndpointModels,
   EndpointPatch,
   Permissions,
+  SecretInfo,
+  SecretList,
   Session,
   SessionDetail,
   SettingsSaved,
@@ -80,6 +83,18 @@ export const api = {
     request<Session>("POST", `${sid(id)}/endpoint`, { endpoint }),
   decide: (id: string, requestId: string, decision: Decision) =>
     request<void>("POST", `${sid(id)}/permissions/${encodeURIComponent(requestId)}`, { decision }),
+  /** Answer a question a tool put to the user (an `elicitation` event). */
+  answer: (id: string, requestId: string, action: ElicitAction, content?: Record<string, unknown>) =>
+    request<void>("POST", `${sid(id)}/questions/${encodeURIComponent(requestId)}`, { action, content }),
+  /** Names and metadata of the session's secrets; never values. */
+  secrets: (id: string) => request<SecretList>("GET", `${sid(id)}/secrets`),
+  /** A secret's value, for the holder's screen only. */
+  secret: (id: string, name: string) =>
+    request<{ name: string; value: string }>("GET", `${sid(id)}/secrets/${encodeURIComponent(name)}`),
+  setSecret: (id: string, name: string, value: string) =>
+    request<SecretInfo>("PUT", `${sid(id)}/secrets/${encodeURIComponent(name)}`, { value }),
+  deleteSecret: (id: string, name: string) =>
+    request<void>("DELETE", `${sid(id)}/secrets/${encodeURIComponent(name)}`),
   stop: (id: string) => request<void>("POST", `${sid(id)}/stop`),
   compact: (id: string) => request<void>("POST", `${sid(id)}/compact`),
   /** Take the session from whoever holds it; the old holder is cut off. */

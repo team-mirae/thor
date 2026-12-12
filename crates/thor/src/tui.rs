@@ -744,7 +744,11 @@ impl Ui {
         let dim = |hint: &str| p.dim(&prompt_ui::cut(hint, cw.saturating_sub(5)));
         let title = self.state.box_title();
         let (title, body, cursor): (String, Vec<String>, Option<(usize, usize)>) = if !self.overlay.is_empty() {
-            (title, vec![dim("answer the menu above · enter select · esc cancel")], None)
+            let hint = match self.state {
+                State::Showing(_) => "the secret is shown above, not in the conversation · enter hides it",
+                _ => "answer the menu above · enter select · esc cancel",
+            };
+            (title, vec![dim(hint)], None)
         } else if let (Some(pv), Some((rows, (caret_row, caret_col)))) = (&editing, &message) {
             if pv.buf.is_empty() {
                 let hint = if let Some(h) = self.state.prompt_hint() {
@@ -767,7 +771,11 @@ impl Ui {
         } else if let Some(a) = &self.answer {
             let shown = prompt_ui::visible(a, cw.saturating_sub(6).max(8));
             let at = shown.width();
-            let body = if shown.is_empty() { dim("type a, A or d here and press enter · ctrl-c aborts the model") } else { shown };
+            let hint = match self.state {
+                State::Question(_) => "type your answer here and press enter · ctrl-c aborts the model",
+                _ => "type a, A or d here and press enter · ctrl-c aborts the model",
+            };
+            let body = if shown.is_empty() { dim(hint) } else { shown };
             (title, vec![body], Some((0, at)))
         } else if self.state == State::Ready {
             ("MESSAGE".to_owned(), vec![dim("one moment…")], None)

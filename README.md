@@ -77,7 +77,7 @@ api_key_env = "ANTHROPIC_API_KEY"
 
 ## The terminal UI
 
-`thor` takes the whole terminal. The conversation scrolls at the top; the message box is pinned near the bottom, and the status panel sits under it, always on screen, including while the agent works. Every reading has a label and a word, never just a colour: `STATE ● READY`, `MODEL`, `PROVIDER`, `EFFORT`, `FAST`, `KEY ● SET`, `DIR`, `CONTEXT … % full`, `SANDBOX ● ON`, `MCP`, `SESSION`, `VERSION`. A reading that does not apply says `N/A` and why.
+`thor` takes the whole terminal. The conversation scrolls at the top; the message box is pinned near the bottom, and the status panel sits under it, always on screen, including while the agent works. Every reading has a label and a word, never just a colour: `STATE ● READY`, `MODEL`, `PROVIDER`, `EFFORT`, `FAST`, `KEY ● SET`, `DIR`, `CONTEXT … % full`, `SANDBOX ● ON`, `TOOLS`, `SESSION`, and `SECRETS` and `COURIER` once the session has any, `VERSION`. A reading that does not apply says `N/A` and why.
 
 - Type `/` for the command menu: `/providers`, `/models`, `/effort LEVEL`, `/fast on|off`, `/auth`, `/setup`, `/update`, `/compact`, `/clear`, `/claim`, `/new`, `/status`, `/help`, `/quit`.
 - A `/` opens the menu only when you type it. Text that is pasted or dragged into the terminal is always a message, even when it starts with a slash (a file path, a copied `/command`); this relies on the terminal's bracketed paste, which also works over ssh.
@@ -87,6 +87,25 @@ api_key_env = "ANTHROPIC_API_KEY"
 - The UI paints the terminal's background ink (#15171A) and text paper (#F6F5F2), and gives the terminal its own colours back on exit. Set `theme = "terminal"` in `thor.toml` to keep your terminal theme. Terminals that ignore OSC 10/11 (macOS Terminal.app) keep their own background.
 
 Effort is sent as `output_config.effort` (Anthropic) or `reasoning_effort` (OpenAI and OpenRouter); fast mode as `speed: "fast"` with the `fast-mode-2026-02-01` beta (Claude Opus 5.5, Fable 5.2, Mythos 5.2) or `service_tier: "fast"` (OpenAI). Set defaults per endpoint with `effort = "high"` and `fast = true`.
+
+## Tools
+
+Everything the model can call is one kind of thing, whatever it came from: it has an id, a network need, a sandbox class and a permission rule. `/tools` (or `thor tool list`) shows them all; the `TOOLS` reading counts them and names the first problem (`23 READY · 1 DOWN (mcp github: 401)`).
+
+| Source | Tools | Comes from |
+| --- | --- | --- |
+| system | `fs.read`, `fs.write`, `fs.edit`, `fs.glob`, `fs.grep`, `shell.sandboxed`, `shell.user` | built in. The sandboxed shell writes only inside the working directory; `shell.user` runs as you and has its own rules |
+| skill | `skill.<name>` | folders with a `SKILL.md` in `.claude/skills`, `.thor/skills`, `.codex/skills`, `.agents/skills`, here or in your home. Claude and ChatGPT/Codex skills work unchanged |
+| mcp | `mcp.<server>.<tool>`, plus `resource_list` / `resource_read` per server | `.mcp.json`, `~/.config/thor/mcp.json`, `[mcp_servers]`. Current protocol (2026-07-28) and the older handshake ones; stdio, HTTP and legacy SSE; `thor mcp login NAME` for servers that want OAuth. A server's prompts are `/server:prompt` commands, and `@server:uri` in a message attaches a resource |
+| courier | `courier.<service>.<route>`, `courier.request` | HTTP routes declared in `[courier]` of `thor.toml`, `~/.config/thor/courier.toml` or a skill. Requests go only where you said; redirects are not followed |
+| secret | `secret.generate`, `put`, `list`, `delete`, `show_user` | the session's own secret store |
+| agent | `agent.task` | subagents |
+
+Permission rules are `action` + `tool(subject)` in `~/.config/thor/permissions.toml`, last match wins: `allow fs.read(*)`, `ask shell.sandboxed(cargo *)`, `deny shell.user(*)`, `allow courier.github.*(*)`. Rules from before (`bash(...)`, `read`, `mcp__server__tool`) still work. Without a file, reading is allowed and everything that changes, runs or reaches out is asked about. `thor --offline` keeps working with what needs no network and marks the rest `OFFLINE`.
+
+**Secrets.** The agent can make and use a secret without ever reading it. It refers to one by name (`${secret:db}` in a file it writes or an API call, `"secrets": ["db"]` on a shell command) and thor puts the value in at the last moment and takes it out of everything that comes back. `/secret set NAME` hands it a real key, typed masked; `/secret show NAME` puts a value on your screen, never in the conversation. Secrets live encrypted beside the session; the key is in the macOS Keychain, or in memory only elsewhere (the panel says which).
+
+**Bringing tools in.** `thor tool import skill DIR`, `thor tool import openapi FILE --name NAME` (what ChatGPT Actions use) and `thor tool import mcp FILE` (a Claude Desktop, Claude Code or Codex config). `thor tool check DIR` says what a skill folder becomes and what is wrong with it. [docs/porting.md](docs/porting.md) is the guide for everything else.
 
 ## One session, one holder
 

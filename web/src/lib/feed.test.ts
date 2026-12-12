@@ -208,3 +208,81 @@ describe("compaction and subagents", () => {
     ]);
   });
 });
+
+describe("questions from tools", () => {
+  let seq = 0;
+  const ev = (o: object) => ({ seq: ++seq, at: "2026-12-12T02:54:00Z", ...o }) as SessionEvent;
+  const ask = {
+    type: "elicitation",
+    request_id: "e1",
+    call_id: "c1",
+    source: "mcp github",
+    message: "Which repo?",
+    mode: "form",
+    schema: { type: "object", properties: { repo: { type: "string" } } },
+  };
+
+  it("an elicitation waits as a question card until it is answered", () => {
+    seq = 0;
+    let s = buildFeed([ev(ask)], { ...session, state: "running" });
+    expect(s.session?.state).toBe("waiting");
+    expect(s.items.at(-1)).toMatchObject({ kind: "question", requestId: "e1", source: "mcp github", mode: "form" });
+    s = applyEvent(s, ev({ type: "elicitation_result", request_id: "e1", action: "accept" }));
+    expect(s.items.at(-1)).toMatchObject({ kind: "question", action: "accept" });
+    expect(s.session?.state).toBe("running");
+  });
+
+  it("stays waiting while a permission request is still open", () => {
+    seq = 0;
+    let s = buildFeed(
+      [
+        ev({ type: "permission_request", request_id: "r1", call_id: "c0", tool: "bash", summary: "ls", rule: null, always_pattern: "bash(ls)" }),
+        ev(ask),
+      ],
+      { ...session, state: "running" },
+    );
+    s = applyEvent(s, ev({ type: "elicitation_result", request_id: "e1", action: "decline" }));
+    expect(s.session?.state).toBe("waiting");
+  });
+
+  it("a finished turn expires an unanswered question", () => {
+    seq = 0;
+    const s = buildFeed([ev(ask), ev({ type: "turn_done", stop_reason: "stopped" })], null);
+    expect(s.items.find((i) => i.kind === "question")).toMatchObject({ expired: true });
+  });
+});
+
+describe("secrets", () => {
+  let seq = 0;
+  const ev = (o: object) => ({ seq: ++seq, at: "2026-12-12T02:54:00Z", ...o }) as SessionEvent;
+  const call = (id: string, tool: string) => [
+    ev({ type: "tool_call", call_id: id, tool, summary: "db", input: {} }),
+    ev({ type: "tool_result", call_id: id, ok: true, summary: "ok", output: "" }),
+  ];
+
+  it("a finished secret tool asks the panel to reload; other tools do not", () => {
+    seq = 0;
+    let s = buildFeed(call("c1", "fs.read"), session);
+    expect(s.secretsRev).toBe(0);
+    for (const e of call("c2", "secret.generate")) s = applyEvent(s, e);
+    expect(s.secretsRev).toBe(1);
+  });
+
+  it("a live secret_shown reveals once and leaves a note without the value", () => {
+    seq = 0;
+    const shown = ev({ type: "secret_shown", call_id: "c1", name: "db" });
+    const live = applyEvent({ ...emptyFeed, session }, shown);
+    expect(live.reveal).toEqual({ name: "db", seq: 1 });
+    expect(live.items.at(-1)).toEqual({ kind: "secret", key: "e1", name: "db" });
+    // Loaded as history, it is a note only: nothing pops up on a reload.
+    const loaded = feedReducer(emptyFeed, { type: "init", session, events: [shown] });
+    expect(loaded.reveal).toBeUndefined();
+    expect(loaded.items.at(-1)).toMatchObject({ kind: "secret", name: "db" });
+  });
+
+  it("a notice is shown as a note", () => {
+    seq = 0;
+    const s = buildFeed([ev({ type: "notice", text: "1 secret removed from your message" })], session);
+    expect(s.items).toEqual([{ kind: "note", key: "e1", text: "1 secret removed from your message" }]);
+  });
+});

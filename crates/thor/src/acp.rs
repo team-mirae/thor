@@ -126,6 +126,7 @@ where
         rules,
         mcp_config,
         compaction,
+        secrets: thor_core::tool::secret::Vault::open(store.dir()),
         store,
         pending: Mutex::default(),
         next_id: AtomicU64::new(0),
@@ -360,21 +361,25 @@ fn stop_reason(s: StopReason) -> &'static str {
     }
 }
 
-/// ACP tool kind (used for icons) for a thor tool name.
+/// ACP tool kind (used for icons) for a thor tool id. Names from before
+/// tools had ids (`bash`) are read as the ids they became.
 fn tool_kind(tool: &str) -> &'static str {
-    match tool {
-        "read" => "read",
-        "write" | "edit" => "edit",
-        "glob" | "grep" => "search",
-        "bash" => "execute",
+    match thor_core::tool::legacy_id(tool).unwrap_or(tool) {
+        "fs.read" => "read",
+        "fs.write" | "fs.edit" => "edit",
+        "fs.glob" | "fs.grep" => "search",
+        "shell.sandboxed" | "shell.user" => "execute",
+        t if t.starts_with("courier.") => "fetch",
+        t if t.starts_with("skill.") => "read",
+        "agent.task" => "think",
         _ => "other",
     }
 }
 
 /// Files a call touches, as absolute paths, for clients that follow along.
 fn tool_locations(tool: &str, input: &Value, cwd: &Path) -> Vec<Value> {
-    match (tool, input["path"].as_str()) {
-        ("read" | "write" | "edit", Some(p)) => vec![json!({"path": cwd.join(p)})],
+    match (thor_core::tool::legacy_id(tool).unwrap_or(tool), input["path"].as_str()) {
+        ("fs.read" | "fs.write" | "fs.edit", Some(p)) => vec![json!({"path": cwd.join(p)})],
         _ => Vec::new(),
     }
 }
@@ -450,6 +455,9 @@ struct Server {
     mcp_config: McpConfig,
     compaction: Compaction,
     store: Store,
+    /// Session secrets, kept beside the sessions. An editor has no screen
+    /// that only the user sees, so values are never shown here.
+    secrets: thor_core::tool::secret::Vault,
     /// Our requests to the client awaiting a reply, by JSON-RPC id.
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, Value>>>>,
     next_id: AtomicU64,
@@ -649,7 +657,7 @@ impl Server {
                 Some(e) => eprintln!("thor acp: mcp {} · error: {e}", s.name),
             }
         }
-        for w in &clients.warnings {
+        for w in &clients.warnings() {
             eprintln!("thor acp: mcp: {w}");
         }
         Some(Arc::new(clients))
@@ -659,6 +667,7 @@ impl Server {
         let mut agent = Agent::new(self.http.clone(), endpoint, cwd, self.rules.clone());
         agent.mcp = mcp;
         agent.compaction = self.compaction;
+        agent.secrets = self.secrets.clone();
         agent
     }
 
@@ -1236,6 +1245,10 @@ mod tests {
         assert_eq!(tool_kind("glob"), "search");
         assert_eq!(tool_kind("grep"), "search");
         assert_eq!(tool_kind("bash"), "execute");
+        assert_eq!(tool_kind("shell.user"), "execute");
+        assert_eq!(tool_kind("fs.grep"), "search");
+        assert_eq!(tool_kind("courier.github.issues.create"), "fetch");
+        assert_eq!(tool_kind("mcp.github.get_issue"), "other");
         assert_eq!(tool_kind("mystery"), "other");
         assert_eq!(stop_reason(StopReason::EndTurn), "end_turn");
         assert_eq!(stop_reason(StopReason::MaxTurns), "max_turn_requests");
@@ -1788,12 +1801,14 @@ mod tests {
     /// A stdio MCP server in sh with one tool, `hello`; it answers requests 1-3 in order.
     const SH_SERVER: &str = r#"
 read line
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"sh","version":"0"}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}'
+read line
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"sh","version":"0"}}}'
 read line
 read line
-printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"hello","description":"Say hello","inputSchema":{"type":"object"}}]}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"hello","description":"Say hello","inputSchema":{"type":"object"}}]}}'
 read line
-printf '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"hello %s"}]}}\n' "$GREETING"
+printf '{"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"hello %s"}]}}\n' "$GREETING"
 read line
 "#;
 

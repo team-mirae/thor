@@ -135,6 +135,31 @@ export interface EndpointModels {
 
 export type Decision = "allow_once" | "allow_always" | "deny";
 
+/** A session secret: everything but its value. */
+export interface SecretInfo {
+  name: string;
+  /** Characters in the value. */
+  length: number;
+  /** `generated` (by the agent), `model` (a value the agent had) or `user`. */
+  by: "generated" | "model" | "user";
+  alphabet?: string;
+  bits?: number;
+  created: string;
+  uses: { tool: string; at: string }[];
+  /** Too short to hide from tool output. */
+  short: boolean;
+}
+
+/** GET /api/sessions/:id/secrets. */
+export interface SecretList {
+  /** Where the key lives: `memory` means the secrets are lost when thord stops. */
+  kept: "keychain" | "memory";
+  secrets: SecretInfo[];
+}
+
+/** What the user did with a question from a tool. */
+export type ElicitAction = "accept" | "decline" | "cancel";
+
 export type StopReason = "end_turn" | "stopped" | "max_turns";
 
 interface EventBase {
@@ -164,6 +189,24 @@ export type SessionEvent = EventBase &
         always_pattern: string;
       }
     | { type: "permission_decision"; request_id: string; decision: Decision }
+    | {
+        type: "elicitation";
+        request_id: string;
+        call_id: string;
+        /** Who asks, e.g. `mcp github`. */
+        source: string;
+        message: string;
+        mode: "form" | "url";
+        /** mode `form`: a flat JSON Schema of the fields to fill in. */
+        schema?: Record<string, unknown>;
+        /** mode `url`: the link the user is asked to open. */
+        url?: string;
+      }
+    | { type: "elicitation_result"; request_id: string; action: ElicitAction }
+    /** `secret.show_user`: the holder's client fetches the value for its own screen. */
+    | { type: "secret_shown"; call_id: string; name: string }
+    /** Something to tell the user that is not part of the conversation. */
+    | { type: "notice"; text: string }
     | { type: "usage"; input_tokens: number; output_tokens: number }
     | { type: "endpoint_changed"; endpoint: string }
     | { type: "turn_done"; stop_reason: StopReason }

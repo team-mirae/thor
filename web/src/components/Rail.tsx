@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import type { Endpoint, Session, Status } from "../api/types";
 import type { FileRead } from "../lib/feed";
 import { formatNumber, stripScheme } from "../lib/format";
@@ -14,8 +15,10 @@ export function Rail(props: {
   endpoint: Endpoint | undefined;
   status: Status | undefined;
   files: FileRead[];
+  /** Extra sections, shown after the files (the session's secrets). */
+  children?: ReactNode;
 }) {
-  const { session, endpoint, status, files } = props;
+  const { session, endpoint, status, files, children } = props;
   const t = useT();
   const selftest = status?.selftest.find((s) => s.endpoint === endpoint?.name);
   return (
@@ -79,6 +82,7 @@ export function Rail(props: {
           <span className="k">{t("rail.noFiles")}</span>
         )}
       </section>
+      {children}
       <section>
         <h2>{t("rail.sandbox")}</h2>
         <span>{status?.sandbox ?? "–"}</span>

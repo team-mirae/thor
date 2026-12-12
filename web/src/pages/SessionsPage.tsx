@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
 import { useParams } from "react-router-dom";
 import { api, errorMessage } from "../api/client";
-import type { Decision } from "../api/types";
+import type { Decision, ElicitAction } from "../api/types";
 import { Composer } from "../components/Composer";
 import { Feed } from "../components/Feed";
 import { HolderBanner } from "../components/HolderBanner";
 import { Rail } from "../components/Rail";
+import { SecretsPanel } from "../components/SecretsPanel";
 import { Segmented } from "../components/Segmented";
 import { SessionList } from "../components/SessionList";
 import { NewSessionButton } from "../components/Sidebar";
@@ -116,6 +117,12 @@ function SessionView({ id }: { id: string }) {
       throw e;
     });
 
+  const answer = (requestId: string, action: ElicitAction, content?: Record<string, unknown>) =>
+    api.answer(id, requestId, action, content).catch((e: unknown) => {
+      noteHolder(e);
+      throw e;
+    });
+
   if (loadError) {
     return (
       <main className="main page" id="content">
@@ -195,6 +202,7 @@ function SessionView({ id }: { id: string }) {
             items={feed.items}
             openRequestId={mayAct ? open?.requestId : undefined}
             onDecide={decide}
+            onAnswer={answer}
             readOnly={!mayAct}
             empty={t("sessions.emptyFeed", { endpoint: session?.endpoint ?? "" })}
           />
@@ -206,7 +214,15 @@ function SessionView({ id }: { id: string }) {
         )}
         <Composer sessionId={id} state={session?.state} lockedNotice={lockedNotice} onHolder={setHolder} />
       </main>
-      <Rail session={session} endpoint={endpoint} status={status.data} files={feed.filesRead} />
+      <Rail session={session} endpoint={endpoint} status={status.data} files={feed.filesRead}>
+        <SecretsPanel
+          sessionId={id}
+          mayAct={mayAct}
+          refreshKey={feed.secretsRev}
+          reveal={feed.reveal}
+          onHolder={noteHolder}
+        />
+      </Rail>
     </>
   );
 }

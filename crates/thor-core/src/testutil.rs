@@ -125,11 +125,15 @@ pub struct Rec {
     pub events: Vec<crate::events::EventKind>,
     pub asks: Vec<crate::agent::Ask>,
     pub decision: crate::events::Decision,
+    /// Whether there is a screen only the user sees.
+    pub screen: bool,
+    /// Secrets shown on it: name and value.
+    pub revealed: Vec<(String, String)>,
 }
 
 impl Rec {
     pub fn new(decision: crate::events::Decision) -> Self {
-        Self { events: Vec::new(), asks: Vec::new(), decision }
+        Self { events: Vec::new(), asks: Vec::new(), decision, screen: false, revealed: Vec::new() }
     }
 }
 
@@ -143,10 +147,57 @@ impl crate::agent::Host for Rec {
         let d = self.decision;
         Box::pin(async move { d })
     }
+
+    fn reveal(&mut self, secret: crate::tool::secret::Reveal) -> futures::future::BoxFuture<'_, bool> {
+        if self.screen {
+            self.revealed.push((secret.name, secret.value));
+        }
+        let shown = self.screen;
+        Box::pin(async move { shown })
+    }
 }
 
 /// An agent on `ep` in the temp dir with the default rules.
 pub fn agent(ep: Endpoint) -> crate::agent::Agent {
     let rules = crate::permissions::Rules::new(crate::permissions::default_rules(), None).unwrap();
     crate::agent::Agent::new(reqwest::Client::new(), ep, std::env::temp_dir(), rules)
+}
+
+/// A fresh directory under the temp dir, unique per call.
+pub fn tmp_dir(tag: &str) -> std::path::PathBuf {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!("thor-{tag}-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d.canonicalize().unwrap_or(d)
+}
+
+/// Call `tool` in `cwd` with a host that allows every question.
+pub async fn call_tool(tool: &dyn crate::tool::Tool, input: Value, cwd: &std::path::Path) -> crate::tool::Outcome {
+    let mut host = Rec::new(crate::events::Decision::AllowOnce);
+    call_tool_with(tool, input, cwd, &mut host).await
+}
+
+/// [`call_tool`] with the caller's host.
+pub async fn call_tool_with(
+    tool: &dyn crate::tool::Tool,
+    input: Value,
+    cwd: &std::path::Path,
+    host: &mut dyn crate::agent::Host,
+) -> crate::tool::Outcome {
+    call_tool_in(tool, input, cwd, &crate::tool::secret::Vault::memory(), host).await
+}
+
+/// [`call_tool_with`] with the caller's secrets (session `test`).
+pub async fn call_tool_in(
+    tool: &dyn crate::tool::Tool,
+    input: Value,
+    cwd: &std::path::Path,
+    secrets: &crate::tool::secret::Vault,
+    host: &mut dyn crate::agent::Host,
+) -> crate::tool::Outcome {
+    let (dirs, http) = (crate::Dirs::none(), reqwest::Client::new());
+    let mut cx = crate::tool::CallCx { cwd, dirs: &dirs, session: "test", call_id: "c1", http: &http, secrets, host };
+    tool.call(&mut cx, input).await
 }

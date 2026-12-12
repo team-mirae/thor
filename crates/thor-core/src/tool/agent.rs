@@ -1,9 +1,10 @@
-//! Subagents: the `task` tool runs a fresh child [`Agent`] on the same
-//! endpoint, working directory and permission rules, with its own history,
-//! and returns the child's final message.
+//! The `agent` source: subagents. `agent.task` runs a fresh child [`Agent`]
+//! on the same endpoint, working directory and permission rules, with its
+//! own history, and returns the child's final message.
 //!
-//! Children cannot start further subagents (depth 1). Several `task` calls in
-//! one assistant message run concurrently. A child's events reach the
+//! A child gets a restricted registry: the same tools minus `agent.*` (so
+//! depth stays 1), or only the tools named in the call's `tools`. Several
+//! `agent.task` calls in one assistant message run concurrently. A child's events reach the
 //! parent's host through a channel and are re-emitted one at a time:
 //!
 //! - its `tool_call`, `tool_result`, `error` and `compacted` events are
@@ -15,37 +16,69 @@
 //!   and the summary prefixed with `[<description>]`. Questions are asked one
 //!   at a time; "always allow" also adds the rule to the parent.
 
-use crate::agent::{Agent, Ask, Host, EVENT_OUTPUT_MAX};
+use crate::agent::{Agent, Ask, Elicit, Elicited, Host, EVENT_OUTPUT_MAX};
 use crate::events::{Decision, EventKind, StopReason};
 use crate::permissions::{Action, Rule};
-use crate::provider::{Block, Role, ToolSpec};
-use crate::tools::Outcome;
+use crate::provider::{Block, Role};
+use crate::tool::{CallCx, Meta, Outcome, Source, Tool};
 use futures::channel::{mpsc, oneshot};
 use futures::future::BoxFuture;
 use futures::StreamExt;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-/// Name of the tool that starts a subagent.
-pub const TOOL: &str = "task";
+/// Most images of one tool call passed on to the model.
+const IMAGES_PER_CALL: usize = 4;
 
-pub fn spec() -> ToolSpec {
-    ToolSpec {
-        name: TOOL,
-        description: "Start a subagent: a fresh agent with the same tools (except task) and permission rules but \
-                      an empty history. It works on `prompt` by itself and returns its final report. Use it for \
-                      self-contained searches, investigations or changes that would otherwise fill this \
-                      conversation. The subagent cannot see this conversation, so put everything it needs in \
-                      `prompt`, including what to report back. Several task calls in one message run in parallel.",
-        schema: json!({
-            "type": "object",
-            "properties": {
-                "description": {"type": "string", "description": "Short label for the task (3-6 words), shown to the user"},
-                "prompt": {"type": "string", "description": "Complete instructions for the subagent"},
-            },
-            "required": ["description", "prompt"],
-        }),
+/// Id of the tool that starts a subagent.
+pub const TOOL: &str = "agent.task";
+
+struct Task {
+    meta: Meta,
+}
+
+impl Tool for Task {
+    fn meta(&self) -> &Meta {
+        &self.meta
     }
+
+    fn subject(&self, input: &Value) -> String {
+        input["description"].as_str().unwrap_or_default().trim().to_owned()
+    }
+
+    fn always(&self, _: &str) -> String {
+        "*".into()
+    }
+
+    /// The agent loop runs `agent.task` itself, so that several run side by
+    /// side and their questions reach the user one at a time.
+    fn call<'a>(&'a self, _: &'a mut CallCx<'_>, _: Value) -> BoxFuture<'a, Outcome> {
+        Box::pin(async { Outcome::err("agent.task runs in the agent loop") })
+    }
+}
+
+/// `agent.task`, offered to agents that may start subagents.
+pub fn tool() -> std::sync::Arc<dyn Tool> {
+    std::sync::Arc::new(Task {
+        meta: Meta::new(
+            TOOL,
+            "Start a subagent: a fresh agent with the same tools (except this one) and permission rules but \
+             an empty history. It works on `prompt` by itself and returns its final report. Use it for \
+             self-contained searches, investigations or changes that would otherwise fill this \
+             conversation. The subagent cannot see this conversation, so put everything it needs in \
+             `prompt`, including what to report back. Several calls in one message run in parallel.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "description": {"type": "string", "description": "Short label for the task (3-6 words), shown to the user"},
+                    "prompt": {"type": "string", "description": "Complete instructions for the subagent"},
+                    "tools": {"type": "array", "items": {"type": "string"}, "description": "Optional: give the subagent only these tools, as ids or globs over ids, e.g. [\"fs.*\", \"shell.sandboxed\"]. Default: every tool you have except this one."},
+                },
+                "required": ["description", "prompt"],
+            }),
+            Source::Agent,
+        ),
+    })
 }
 
 /// The child's first message: the task, framed so it knows who reads its reply.
@@ -60,6 +93,8 @@ fn framed_prompt(description: &str, prompt: &str) -> String {
 enum Msg {
     Emit { call_id: String, ev: EventKind },
     Ask { call_id: String, ask: Ask, reply: oneshot::Sender<Decision> },
+    Elicit { call_id: String, question: Elicit, reply: oneshot::Sender<Elicited> },
+    Progress { call_id: String, note: String },
 }
 
 /// Host given to a child: forwards everything to the parent's loop.
@@ -82,6 +117,21 @@ impl Host for ChildHost {
             }
             rx.await.unwrap_or(Decision::Deny)
         })
+    }
+
+    fn elicit(&mut self, question: Elicit) -> BoxFuture<'_, Elicited> {
+        let (reply, rx) = oneshot::channel();
+        let sent = self.tx.unbounded_send(Msg::Elicit { call_id: self.call_id.clone(), question, reply });
+        Box::pin(async move {
+            if sent.is_err() {
+                return Elicited::cancel();
+            }
+            rx.await.unwrap_or_else(|_| Elicited::cancel())
+        })
+    }
+
+    fn progress(&mut self, _call_id: &str, note: &str) {
+        let _ = self.tx.unbounded_send(Msg::Progress { call_id: self.call_id.clone(), note: note.to_owned() });
     }
 }
 
@@ -118,56 +168,45 @@ fn run_child(mut child: Agent, prompt: String, mut host: ChildHost) -> BoxFuture
             })
             .unwrap_or_default();
         let calls = format!("{tool_calls} tool call{}", if tool_calls == 1 { "" } else { "s" });
-        let outcome = match r {
-            Ok(StopReason::EndTurn) => Outcome {
-                ok: true,
-                summary: calls,
-                output: if final_text.trim().is_empty() {
-                    "(the subagent finished without a final message)".into()
-                } else {
-                    final_text
-                },
-            },
-            Ok(reason) => Outcome {
-                ok: false,
-                summary: format!("{calls} · stopped ({reason:?})"),
-                output: format!(
+        let mut outcome = match r {
+            Ok(StopReason::EndTurn) => Outcome::ok(
+                calls,
+                if final_text.trim().is_empty() { "(the subagent finished without a final message)".into() } else { final_text },
+            ),
+            Ok(reason) => Outcome::failed(
+                format!("{calls} · stopped ({reason:?})"),
+                format!(
                     "The subagent stopped before finishing ({}). Its last message:\n{final_text}",
                     match reason {
                         StopReason::MaxTurns => "it reached the maximum number of model calls",
                         _ => "it was stopped",
                     }
                 ),
-            },
-            Err(e) => Outcome { ok: false, summary: format!("{calls} · error"), output: format!("The subagent failed: {e}") },
+            ),
+            Err(e) => Outcome::failed(format!("{calls} · error"), format!("The subagent failed: {e}")),
         };
-        let outcome = Outcome { output: crate::truncate(&outcome.output, crate::tools::MODEL_OUTPUT_MAX), ..outcome };
+        outcome.truncate(crate::tool::MODEL_OUTPUT_MAX);
         Done { outcome, output_tokens: child.usage.output_tokens }
     })
 }
 
 impl Agent {
-    /// The tools offered to the model: the built-in ones, plus `task` when
-    /// this agent may start subagents.
-    pub(crate) fn tool_specs(&self) -> Vec<ToolSpec> {
-        let mut v = crate::tools::specs();
-        if self.subagents {
-            v.push(spec());
-        }
-        v
-    }
-
     /// Run the tool calls of one assistant message and return their results
     /// in order. `task` calls run together, concurrently, at the position of
     /// the first one; the others run one by one.
     pub(crate) async fn run_calls(&mut self, calls: Vec<(String, String, Value)>, host: &mut dyn Host) -> Vec<Block> {
         let mut outcomes: Vec<Option<Outcome>> = vec![None; calls.len()];
-        let tasks: Vec<usize> = (0..calls.len()).filter(|&i| calls[i].1 == TOOL).collect();
+        if self.registry.is_empty() {
+            self.registry = std::sync::Arc::new(self.tools());
+        }
+        let registry = self.registry.clone();
+        let is_task = |name: &str| registry.get(name).is_some_and(|t| t.meta().id == TOOL) || crate::tool::legacy_id(name) == Some(TOOL);
+        let tasks: Vec<usize> = (0..calls.len()).filter(|&i| is_task(&calls[i].1)).collect();
         for (i, (id, tool, input)) in calls.iter().enumerate() {
             if outcomes[i].is_some() {
                 continue;
             }
-            if tool != TOOL {
+            if !is_task(tool) {
                 outcomes[i] = Some(self.call(id, tool, input, host).await);
             } else if !self.subagents {
                 outcomes[i] = Some(refuse(id, input, host, "Subagents cannot start further subagents; do the work yourself."));
@@ -178,14 +217,17 @@ impl Agent {
                 }
             }
         }
-        calls
-            .into_iter()
-            .zip(outcomes)
-            .map(|((id, _, _), o)| {
-                let o = o.expect("every call has an outcome");
-                Block::ToolResult { tool_use_id: id, content: o.output, is_error: !o.ok }
-            })
-            .collect()
+        // Results first, then the images they carry: providers want a tool
+        // call's result directly after it.
+        let mut results = Vec::new();
+        let mut images = Vec::new();
+        for ((id, _, _), o) in calls.into_iter().zip(outcomes) {
+            let o = o.expect("every call has an outcome");
+            images.extend(o.images().into_iter().take(IMAGES_PER_CALL).map(|(mime_type, data)| Block::Image { mime_type, data }));
+            results.push(Block::ToolResult { tool_use_id: id, content: o.text(), is_error: !o.ok });
+        }
+        results.extend(images);
+        results
     }
 
     /// Run `task` calls concurrently, relaying the children's events and
@@ -205,7 +247,13 @@ impl Agent {
                 input: input.clone(),
             });
             if description.is_empty() || prompt.is_empty() {
-                let o = Outcome { ok: false, summary: "invalid input".into(), output: "task needs a non-empty `description` and `prompt`.".into() };
+                let o = Outcome::failed("invalid input", "agent.task needs a non-empty `description` and `prompt`.");
+                emit_result(host, call_id, &o);
+                done.push((idx, o));
+                continue;
+            }
+            if let (Action::Deny, rule) = self.rules.check(TOOL, &description) {
+                let o = Outcome::failed("denied", format!("Denied by rule {}.", rule.unwrap_or("?")));
                 emit_result(host, call_id, &o);
                 done.push((idx, o));
                 continue;
@@ -213,6 +261,18 @@ impl Agent {
             let mut child = Agent::new(self.http.clone(), self.endpoint.clone(), self.cwd.clone(), self.rules.clone());
             child.subagents = false;
             child.compaction = self.compaction;
+            child.dirs = self.dirs.clone();
+            child.mcp = self.mcp.clone();
+            child.offline = self.offline;
+            child.session_id = self.session_id.clone();
+            child.secrets = self.secrets.clone();
+            child.courier = self.courier.clone();
+            child.keys = self.keys.clone();
+            child.listeners = self.listeners.clone();
+            // A smaller set named in the call; never wider than the parent's.
+            let named: Vec<String> =
+                input["tools"].as_array().into_iter().flatten().filter_map(|t| t.as_str()).map(str::to_owned).collect();
+            child.tool_filter = if named.is_empty() { self.tool_filter.clone() } else { Some(named) };
             labels.insert(call_id.to_owned(), description.clone());
             let h = ChildHost { call_id: call_id.to_owned(), tx: tx.clone() };
             let fut = run_child(child, framed_prompt(&description, &prompt), h);
@@ -244,7 +304,7 @@ fn emit_result(host: &mut dyn Host, call_id: &str, o: &Outcome) {
         call_id: call_id.to_owned(),
         ok: o.ok,
         summary: o.summary.clone(),
-        output: crate::truncate(&o.output, EVENT_OUTPUT_MAX),
+        output: crate::truncate(&o.text(), EVENT_OUTPUT_MAX),
     });
 }
 
@@ -255,7 +315,7 @@ fn refuse(call_id: &str, input: &Value, host: &mut dyn Host, why: &str) -> Outco
         summary: input["description"].as_str().unwrap_or(TOOL).to_owned(),
         input: input.clone(),
     });
-    let o = Outcome { ok: false, summary: "not allowed".into(), output: why.into() };
+    let o = Outcome::failed("not allowed", why);
     emit_result(host, call_id, &o);
     o
 }
@@ -296,6 +356,23 @@ impl Relay<'_> {
                         self.host.emit(EventKind::PermissionDecision { request_id: id, decision });
                     }
                 }
+                // A tool's question inside the child: the parent's record
+                // shows it under the task call, with ids that cannot clash.
+                EventKind::Elicitation { request_id, call_id: child_call, source, message, mode, schema, url } => {
+                    let source = format!("[{}] {source}", self.label(&call_id));
+                    self.host.emit(EventKind::Elicitation {
+                        request_id: format!("{call_id}/{request_id}"),
+                        call_id: format!("{call_id}/{child_call}"),
+                        source,
+                        message,
+                        mode,
+                        schema,
+                        url,
+                    });
+                }
+                EventKind::ElicitationResult { request_id, action } => {
+                    self.host.emit(EventKind::ElicitationResult { request_id: format!("{call_id}/{request_id}"), action });
+                }
                 ev @ (EventKind::ToolCall { .. }
                 | EventKind::ToolResult { .. }
                 | EventKind::Error { .. }
@@ -320,6 +397,14 @@ impl Relay<'_> {
                 }
                 let _ = reply.send(decision);
             }
+            Msg::Elicit { call_id, mut question, reply } => {
+                question.request_id = format!("{call_id}/{}", question.request_id);
+                question.call_id = format!("{call_id}/{}", question.call_id);
+                question.source = format!("[{}] {}", self.label(&call_id), question.source);
+                let _ = reply.send(self.host.elicit(question).await);
+            }
+            // Shown against the task call the child runs under.
+            Msg::Progress { call_id, note } => self.host.progress(&call_id, &note),
         }
     }
 }
@@ -394,7 +479,7 @@ mod tests {
         // Children were offered no `task` tool; the parent was.
         let seen = seen.lock().unwrap();
         for b in seen.iter() {
-            assert_eq!(tool_names(b).contains(&"task".to_owned()), !is_child(b), "{b}");
+            assert_eq!(tool_names(b).contains(&"agent_task".to_owned()), !is_child(b), "{b}");
         }
 
         // Child permission questions went through the parent's host with
@@ -413,7 +498,7 @@ mod tests {
         // "Always allow" in a child reached the parent's rules.
         assert_eq!(a.rules.check("bash", "echo again").0, Action::Allow);
         // The task rows themselves are ordinary tool_call/tool_result events.
-        assert!(h.events.iter().any(|e| matches!(e, EventKind::ToolCall { tool, summary, .. } if tool == "task" && summary == "alpha job")));
+        assert!(h.events.iter().any(|e| matches!(e, EventKind::ToolCall { tool, summary, .. } if tool == TOOL && summary == "alpha job")));
         assert!(h.events.iter().any(|e| matches!(e, EventKind::ToolResult { call_id, ok: true, summary, .. } if call_id == "t2" && summary == "1 tool call")));
     }
 
@@ -431,7 +516,7 @@ mod tests {
         let r = child.run_calls(calls, &mut h).await;
         assert!(matches!(&r[0], Block::ToolResult { is_error: true, content, .. } if content.contains("cannot start")));
         assert!(h.asks.is_empty());
-        assert!(!child.tool_specs().iter().any(|s| s.name == TOOL));
+        assert!(child.tools().get(TOOL).is_none() && testutil::agent(ep.clone()).tools().get("agent_task").is_some());
 
         let mut parent = testutil::agent(ep);
         let calls = vec![("y1".to_owned(), "task".to_owned(), json!({"description":"d"}))];

@@ -112,6 +112,7 @@ pub fn transcript(messages: &[Message]) -> String {
                     if *is_error { "ERROR" } else { "RESULT" },
                     crate::truncate(content, TRANSCRIPT_BLOCK_MAX)
                 ),
+                (_, Block::Image { mime_type, .. }) => format!("TOOL IMAGE: {mime_type}"),
             };
             out.push_str(&line);
             out.push_str("\n\n");

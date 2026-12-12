@@ -13,11 +13,14 @@ mod tui;
 
 use clap::{Parser, Subcommand};
 use futures::future::BoxFuture;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
-use thor_core::agent::{Agent, Ask, Host};
+use thor_core::tool::secret::{Kept, Vault};
+use thor_core::agent::{Agent, Ask, Elicit, ElicitMode, Elicited, Host};
 use thor_core::config::{Config, Endpoint};
 use thor_core::events::{Decision, EventKind, StopReason};
 use thor_core::lease::{Holder, Lease, Watch};
@@ -56,6 +59,10 @@ struct Args {
     /// Working directory for the agent. Default: the current directory.
     #[arg(long, short = 'C')]
     cwd: Option<PathBuf>,
+    /// Work without the network: tools that need it are listed as offline
+    /// and refuse to run. Local models, system tools and skills still work.
+    #[arg(long, global = true)]
+    offline: bool,
     /// The prompt. Without one, thor reads prompts interactively (or all of stdin when piped).
     prompt: Vec<String>,
 }
@@ -103,6 +110,76 @@ enum Cmd {
         #[command(subcommand)]
         cmd: McpCmd,
     },
+    /// Tools from every source: system, skills, MCP, courier, secrets, subagents.
+    Tool {
+        #[command(subcommand)]
+        cmd: ToolCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ToolCmd {
+    /// List every tool a session here would have: id, source, network,
+    /// sandbox, state, where it comes from and the rule that applies.
+    List {
+        /// Print JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check a skill folder: its SKILL.md, the tools it asks for and the
+    /// courier routes it brings. Prints what each would look like to the
+    /// model. Exits 1 when something stops it from working.
+    Check {
+        /// The folder holding SKILL.md. Default: the current directory.
+        path: Option<PathBuf>,
+    },
+    /// Bring tools in: a skill folder, an OpenAPI document, or another
+    /// client's MCP server list.
+    Import {
+        #[command(subcommand)]
+        what: ImportCmd,
+    },
+    /// Trust a courier manifest that came with the project, as it is now,
+    /// so its routes are offered.
+    Trust {
+        /// The courier.toml to trust.
+        file: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum ImportCmd {
+    /// Copy a skill folder (Claude, ChatGPT/Codex or thor: the same
+    /// format) into ~/.config/thor/skills, after checking it.
+    Skill {
+        dir: PathBuf,
+        /// Replace a skill of the same name.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Turn an OpenAPI 3 JSON document (what ChatGPT Actions use) into a
+    /// courier service in ~/.config/thor/courier.toml.
+    Openapi {
+        /// A file, or an http(s) URL to fetch it from.
+        source: String,
+        /// Name of the service: its tools are courier.NAME.<operation>.
+        #[arg(long)]
+        name: String,
+        /// The key its credential is read from. Default: the service name.
+        #[arg(long)]
+        key: Option<String>,
+        /// Base URL, when the document names none or the wrong one.
+        #[arg(long)]
+        base: Option<String>,
+    },
+    /// Add the MCP servers of a Claude Desktop, Claude Code or Codex config
+    /// to ~/.config/thor/mcp.json.
+    Mcp {
+        file: PathBuf,
+        /// Replace servers of the same name.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -111,6 +188,11 @@ enum McpCmd {
     List,
     /// Trust the working directory's .mcp.json as it is now, so its servers start.
     Trust,
+    /// Log in to an HTTP server that asks for it (OAuth). Prints a link to
+    /// open; thor never opens a browser itself.
+    Login { name: String },
+    /// Forget the login saved for a server.
+    Logout { name: String },
 }
 
 #[derive(Subcommand)]
@@ -228,6 +310,7 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
             return acp::serve(cfg, endpoint).await;
         }
         Some(Cmd::Mcp { cmd }) => return mcp_command(cmd, &cfg, &resolve_cwd(args.cwd)?, p).await,
+        Some(Cmd::Tool { cmd }) => return tool_command(cmd, &cfg, &resolve_cwd(args.cwd)?, args.offline, p).await,
         None => {}
     }
 
@@ -275,6 +358,10 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
 
     let mut agent = Agent::new(thor_core::http_client(), endpoint, cwd, rules);
     agent.compaction = cfg.compaction;
+    agent.offline = args.offline;
+    agent.secrets = Vault::open(store.dir());
+    agent.secrets.sweep();
+    agent.courier = cfg.courier.clone();
     let mut meta = match saved {
         Some(s) => {
             s.restore_into(&mut agent);
@@ -310,7 +397,9 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
     let mut host = Cli::new(p, interactive);
     host.screen = screen;
     host.hold(&store, lease, false);
-    agent.mcp = start_mcp(&cfg, &agent.cwd, &mut host).await?;
+    let (mcp, notes) = start_mcp(&cfg, &agent.cwd, &mut host).await?;
+    agent.mcp = mcp;
+    agent.notes = notes;
     if interactive && agent.endpoint.key_required && agent.endpoint.api_key().is_none() {
         say!(
             "{}",
@@ -338,6 +427,32 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
                     Some(l) if l.text.trim().is_empty() => continue,
                     Some(l) => (l.text, l.command),
                     None => break,
+                }
+            }
+        };
+        // `/server:prompt`: the prompt an MCP server offers becomes the message.
+        let offered = agent.mcp.as_ref().map(|m| m.prompts()).unwrap_or_default();
+        let call = if typed { text.trim().strip_prefix('/').and_then(|c| prompt_call(c, &offered)) } else { None };
+        let (text, typed) = match call {
+            None => (text, typed),
+            Some(Err(usage)) => {
+                say!("{}", p.dim(&format!("  {usage}")));
+                continue;
+            }
+            Some(Ok((server, name, args))) => {
+                let got = match &agent.mcp {
+                    Some(m) => m.get_prompt(&server, &name, &args, &mut mcp::wire::Quiet).await,
+                    None => Err("no MCP servers".to_owned()),
+                };
+                match got {
+                    Ok(t) => {
+                        say!("{}", p.dim(&format!("  prompt {server}:{name} · {} characters from MCP server {server}", t.chars().count())));
+                        (t, false)
+                    }
+                    Err(e) => {
+                        say!("{} {e}", p.red("error:"));
+                        continue;
+                    }
                 }
             }
         };
@@ -402,6 +517,15 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
                 }
                 ("status", None) => {
                     print_status(p, &status_lines(&agent, Some(&cfg_path)));
+                    continue;
+                }
+                ("tools", None) => {
+                    print_tools(p, &agent);
+                    continue;
+                }
+                ("secret" | "secrets", _) => {
+                    secret_cmd(p, &mut host, &agent, &cfg, cmd);
+                    host.refresh(&agent);
                     continue;
                 }
                 ("models" | "model", arg) => {
@@ -769,8 +893,9 @@ async fn start_mcp(
     cfg: &Config,
     cwd: &Path,
     host: &mut Cli,
-) -> anyhow::Result<Option<Arc<McpClients>>> {
+) -> anyhow::Result<(Option<Arc<McpClients>>, Vec<thor_core::tool::Note>)> {
     let p = host.p;
+    let mut notes = Vec::new();
     let mut trust = mcp::Trust::load_user();
     let mut loaded = mcp::load(&cfg.mcp_servers, Some(cwd), &trust);
     for problem in &loaded.problems {
@@ -788,15 +913,166 @@ async fn start_mcp(
                     tilde(&u.path)
                 ))
             );
+            notes.push(thor_core::tool::Note {
+                label: "project .mcp.json".into(),
+                state: thor_core::tool::State::Untrusted("its servers were not started · thor mcp trust".into()),
+            });
         }
     }
     if loaded.entries.is_empty() {
-        return Ok(None);
+        return Ok((None, notes));
     }
     let opts = mcp::StartOptions::new(thor_core::http_client(), Some(cwd.to_path_buf()));
     let clients = McpClients::start(loaded.entries, &opts).await;
     print_mcp_lines(&clients, p);
-    Ok(Some(Arc::new(clients)))
+    Ok((Some(Arc::new(clients)), notes))
+}
+
+/// `/tools` and `thor tool list`: every tool with its id, source, network,
+/// sandbox, state, where it was defined and the rule that applies.
+fn tool_rows(agent: &Agent) -> (String, Vec<[String; 7]>) {
+    let registry = agent.tools();
+    let rows = registry
+        .metas()
+        .into_iter()
+        .map(|m| {
+            let rule = match agent.rules.applies(&m.id) {
+                Some(r) => format!("{:?} {}", r.action, r.pattern).to_lowercase(),
+                None => "ask (no rule)".into(),
+            };
+            [m.id, m.source.name().into(), m.network.name().into(), m.sandbox.name().into(), m.state.label(), m.provenance, rule]
+        })
+        .collect();
+    let mut reading = registry.tally().reading();
+    for n in &registry.notes {
+        reading.push_str(&format!("\n{}: {}", n.label, n.state.label()));
+    }
+    (reading, rows)
+}
+
+fn print_tools(p: Painter, agent: &Agent) {
+    let (reading, rows) = tool_rows(agent);
+    let w = |i: usize, head: &str| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0).max(head.len());
+    let heads = ["TOOL", "SOURCE", "NETWORK", "SANDBOX", "STATE"];
+    let widths: Vec<usize> = heads.iter().enumerate().map(|(i, h)| w(i, h)).collect();
+    let line = |cells: &[&str]| cells.iter().zip(&widths).map(|(c, w)| format!("{c:<w$}")).collect::<Vec<_>>().join("  ");
+    say_out!("  {}", p.bold(&line(&heads)));
+    for r in &rows {
+        let cells: Vec<&str> = r[..5].iter().map(String::as_str).collect();
+        let text = line(&cells);
+        say_out!("  {}", if r[4] == "ready" { text } else { p.red(&text) });
+        say_out!("  {}", p.dim(&format!("    {} · {}", r[6], one_line(&r[5]))));
+    }
+    for l in reading.lines() {
+        say_out!("  {}", p.dim(l));
+    }
+}
+
+/// `thor tool list`.
+async fn tool_command(cmd: ToolCmd, cfg: &Config, cwd: &Path, offline: bool, p: Painter) -> anyhow::Result<()> {
+    use thor_core::tool::{courier, port};
+    let dirs = thor_core::Dirs::from_env();
+    match cmd {
+        ToolCmd::Check { path } => {
+            let dir = path.unwrap_or_else(|| cwd.to_path_buf());
+            let report = port::check(&dir);
+            for f in &report.facts {
+                say_out!("  {f}");
+            }
+            for w in &report.warnings {
+                say_out!("  {} {w}", p.dim("note:"));
+            }
+            for e in &report.errors {
+                say_out!("  {} {e}", p.red("error:"));
+            }
+            if !report.ok() {
+                std::process::exit(1);
+            }
+            say_out!("{}", p.dim(&format!("  ok · thor tool import skill {} installs it", tilde(&dir))));
+        }
+        ToolCmd::Import { what: ImportCmd::Skill { dir, force } } => {
+            let (to, n) = port::install_skill(&dir, &dirs, force).map_err(anyhow::Error::msg)?;
+            say_out!("installed {n} file{} in {}", if n == 1 { "" } else { "s" }, tilde(&to));
+            for w in port::check(&to).warnings {
+                say_out!("  {} {w}", p.dim("note:"));
+            }
+        }
+        ToolCmd::Import { what: ImportCmd::Openapi { source, name, key, base } } => {
+            let text = if source.starts_with("http://") || source.starts_with("https://") {
+                thor_core::http_client().get(&source).send().await?.error_for_status()?.text().await?
+            } else {
+                std::fs::read_to_string(&source).map_err(|e| anyhow::anyhow!("{source}: {e}"))?
+            };
+            let doc: Value = serde_json::from_str(&text)
+                .map_err(|e| anyhow::anyhow!("{source} is not JSON ({e}); a YAML document has to be converted to JSON first"))?;
+            let (service, notes) = courier::openapi::import(&doc, key.as_deref().unwrap_or(&name), base.as_deref()).map_err(anyhow::Error::msg)?;
+            let routes: Vec<String> = service.routes.iter().map(|r| format!("courier.{name}.{}  {} {}", r.id, r.method, r.path)).collect();
+            let path = courier::manifest::save_services(&dirs, [(name.clone(), service)].into()).map_err(anyhow::Error::msg)?;
+            say_out!("{} route{} of {name} saved in {}", routes.len(), if routes.len() == 1 { "" } else { "s" }, tilde(&path));
+            for r in routes {
+                say_out!("  {r}");
+            }
+            for n in notes {
+                say_out!("  {} {n}", p.dim("note:"));
+            }
+        }
+        ToolCmd::Import { what: ImportCmd::Mcp { file, force } } => {
+            let text = std::fs::read_to_string(&file).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+            let (servers, skipped) = port::read_mcp(&text).map_err(anyhow::Error::msg)?;
+            let found: Vec<String> = servers.keys().cloned().collect();
+            let path = mcp::user_path().ok_or_else(|| anyhow::anyhow!("$HOME is not set"))?;
+            let added = port::save_mcp(&path, servers, force).map_err(anyhow::Error::msg)?;
+            say_out!("{} of {} server{} added to {}: {}", added.len(), found.len(), if found.len() == 1 { "" } else { "s" }, tilde(&path), added.join(", "));
+            for name in found.iter().filter(|n| !added.contains(n)) {
+                say_out!("  {} {name} is already there; --force replaces it", p.dim("kept:"));
+            }
+            for s in skipped {
+                say_out!("  {} {s}", p.dim("skipped:"));
+            }
+        }
+        ToolCmd::Trust { file } => {
+            let file = file.canonicalize().map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+            let text = std::fs::read_to_string(&file)?;
+            let m = courier::Manifest::from_toml(&text).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+            courier::manifest::trust(&dirs).trust(&file, &text)?;
+            say_out!("trusted {} as it is now:", tilde(&file));
+            for (svc, s) in &m.services {
+                say_out!("  courier.{svc}.*  {} route{} to {}", s.routes.len(), if s.routes.len() == 1 { "" } else { "s" }, s.base);
+            }
+            for h in &m.hosts {
+                say_out!("  courier.request may reach {h}");
+            }
+            for l in &m.listen {
+                say_out!("  may listen on {}:{}", l.bind, l.port);
+            }
+        }
+        ToolCmd::List { json } => {
+            let endpoint = cfg.pick(None)?.clone();
+            let rules = Rules::load_user()?;
+            let mut agent = Agent::new(thor_core::http_client(), endpoint, cwd.to_path_buf(), rules);
+            agent.offline = offline;
+            agent.courier = cfg.courier.clone();
+            let loaded = mcp::load(&cfg.mcp_servers, Some(cwd), &mcp::Trust::load_user());
+            if loaded.untrusted.is_some() {
+                agent.notes.push(thor_core::tool::Note {
+                    label: "project .mcp.json".into(),
+                    state: thor_core::tool::State::Untrusted("its servers were not started · thor mcp trust".into()),
+                });
+            }
+            if !loaded.entries.is_empty() {
+                let opts = mcp::StartOptions::new(thor_core::http_client(), Some(cwd.to_path_buf()));
+                agent.mcp = Some(Arc::new(McpClients::start(loaded.entries, &opts).await));
+            }
+            if json {
+                let registry = agent.tools();
+                let v = serde_json::json!({"tools": registry.metas(), "notes": registry.notes, "tally": registry.tally()});
+                say_out!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                print_tools(p, &agent);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn print_mcp_lines(clients: &McpClients, p: Painter) {
@@ -820,12 +1096,199 @@ fn print_mcp_lines(clients: &McpClients, p: Painter) {
             ),
         }
     }
-    for w in &clients.warnings {
+    for w in &clients.warnings() {
         say!("{}", p.dim(&format!("  mcp: {w}")));
     }
 }
 
-/// `thor mcp list` and `thor mcp trust`.
+/// A non-empty line from stdin; never resolves when stdin ends first.
+async fn pasted_line() -> String {
+    let line = tokio::task::spawn_blocking(|| {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match std::io::stdin().read_line(&mut line) {
+                Ok(0) | Err(_) => return None,
+                Ok(_) if line.trim().is_empty() => continue,
+                Ok(_) => return Some(line.trim().to_owned()),
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+    match line {
+        Some(l) => l,
+        None => std::future::pending().await,
+    }
+}
+
+/// The prompts MCP servers offer, as `/server:prompt` commands for the menu.
+fn prompt_commands(agent: &Agent) -> Vec<(String, String, String)> {
+    let Some(mcp) = &agent.mcp else { return Vec::new() };
+    mcp.prompts()
+        .into_iter()
+        .map(|(server, pr)| {
+            let args: Vec<String> = pr
+                .arguments
+                .iter()
+                .map(|a| if a.required { format!("<{}>", a.name) } else { format!("[{}]", a.name) })
+                .collect();
+            let about = pr.description.trim().trim_end_matches('.');
+            let desc = if about.is_empty() {
+                format!("Prompt from MCP server {server}")
+            } else {
+                format!("{about} (MCP server {server})")
+            };
+            (format!("{server}:{}", pr.name), args.join(" "), desc)
+        })
+        .collect()
+}
+
+/// A server, one of its prompts, and the arguments to fill it with.
+type PromptCall = (String, String, BTreeMap<String, String>);
+
+/// `/server:prompt args…` as the prompt it names and its arguments: words
+/// fill the prompt's arguments in order (the last takes the rest of the
+/// line), and `name=value` sets one by name. `None` when no server offers
+/// such a prompt, `Err` with the usage when a required argument is missing.
+fn prompt_call(cmd: &str, offered: &[(String, mcp::Prompt)]) -> Option<Result<PromptCall, String>> {
+    let cmd = cmd.trim();
+    let (word, rest) = cmd.split_once(char::is_whitespace).unwrap_or((cmd, ""));
+    let (server, name) = word.split_once(':')?;
+    let (_, pr) = offered.iter().find(|(s, pr)| s == server && pr.name == name)?;
+    let mut args = BTreeMap::new();
+    let mut rest = rest.trim();
+    // Named ones first, wherever a leading word is `known=value`.
+    loop {
+        let (first, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        match first.split_once('=') {
+            Some((k, v)) if pr.arguments.iter().any(|a| a.name == k) => {
+                args.insert(k.to_owned(), v.to_owned());
+                rest = tail.trim();
+            }
+            _ => break,
+        }
+    }
+    let open: Vec<&str> = pr.arguments.iter().map(|a| a.name.as_str()).filter(|n| !args.contains_key(*n)).collect();
+    for (i, n) in open.iter().enumerate() {
+        if rest.is_empty() {
+            break;
+        }
+        let (value, tail) = if i + 1 == open.len() { (rest, "") } else { rest.split_once(char::is_whitespace).unwrap_or((rest, "")) };
+        args.insert((*n).to_owned(), value.to_owned());
+        rest = tail.trim();
+    }
+    let missing: Vec<&str> =
+        pr.arguments.iter().filter(|a| a.required && !args.contains_key(&a.name)).map(|a| a.name.as_str()).collect();
+    if !missing.is_empty() {
+        let usage: Vec<String> =
+            pr.arguments.iter().map(|a| if a.required { format!("<{}>", a.name) } else { format!("[{}]", a.name) }).collect();
+        return Some(Err(format!("/{word} needs {} · usage: /{word} {}", missing.join(", "), usage.join(" "))));
+    }
+    Some(Ok((server.to_owned(), name.to_owned(), args)))
+}
+
+/// What the user typed for one field of a form, as the JSON value its
+/// schema asks for.
+fn field_value(prop: &Value, answer: &str) -> Result<Value, String> {
+    let answer = answer.trim();
+    let choices = field_choices(prop);
+    let pick = |a: &str| -> Result<Value, String> {
+        let a = a.trim();
+        if let Some((v, _)) = choices.iter().find(|(v, label)| v == a || label == a) {
+            return Ok(json!(v));
+        }
+        match a.parse::<usize>() {
+            Ok(n) if (1..=choices.len()).contains(&n) => Ok(json!(choices[n - 1].0)),
+            _ => Err(format!("{a:?} is not one of the choices")),
+        }
+    };
+    match prop["type"].as_str().unwrap_or("string") {
+        "boolean" => match answer.to_ascii_lowercase().as_str() {
+            "y" | "yes" | "true" | "1" => Ok(json!(true)),
+            "n" | "no" | "false" | "0" => Ok(json!(false)),
+            _ => Err("answer y or n".into()),
+        },
+        "integer" => answer.parse::<i64>().map(|n| json!(n)).map_err(|_| "answer a whole number".to_owned()),
+        "number" => answer.parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| json!(n)).ok_or_else(|| "answer a number".to_owned()),
+        "array" => answer.split(',').filter(|a| !a.trim().is_empty()).map(pick).collect::<Result<Vec<_>, _>>().map(Value::Array),
+        _ if !choices.is_empty() => pick(answer),
+        _ => Ok(json!(answer)),
+    }
+}
+
+/// The values a field may take and what each is called: `enum`, or
+/// `oneOf`/`anyOf` of `const` + `title`, on the field or (for a list) its items.
+fn field_choices(prop: &Value) -> Vec<(String, String)> {
+    let of = if prop["type"] == "array" { &prop["items"] } else { prop };
+    if let Some(values) = of["enum"].as_array() {
+        let names = of["enumNames"].as_array();
+        return values
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| {
+                let v = v.as_str()?.to_owned();
+                let label = names.and_then(|n| n.get(i)).and_then(Value::as_str).unwrap_or(&v).to_owned();
+                Some((v, label))
+            })
+            .collect();
+    }
+    ["oneOf", "anyOf"]
+        .iter()
+        .filter_map(|k| of[*k].as_array())
+        .flatten()
+        .filter_map(|c| {
+            let v = c["const"].as_str()?.to_owned();
+            let label = c["title"].as_str().unwrap_or(&v).to_owned();
+            Some((v, label))
+        })
+        .collect()
+}
+
+/// One line asking for a field: what it is, what to type, the default.
+fn field_question(name: &str, prop: &Value, required: bool) -> String {
+    let mut out = prop["title"].as_str().filter(|t| !t.is_empty()).unwrap_or(name).to_owned();
+    if let Some(d) = prop["description"].as_str().filter(|d| !d.is_empty()) {
+        out.push_str(&format!(" - {}", one_line(d)));
+    }
+    let choices = field_choices(prop);
+    let kind = match prop["type"].as_str().unwrap_or("string") {
+        "boolean" => "y or n".to_owned(),
+        "integer" => "a whole number".to_owned(),
+        "number" => "a number".to_owned(),
+        "array" if !choices.is_empty() => format!("any of, with commas: {}", choice_list(&choices)),
+        _ if !choices.is_empty() => format!("one of: {}", choice_list(&choices)),
+        _ => match prop["format"].as_str() {
+            Some("email") => "an email address".to_owned(),
+            Some("uri") => "a URL".to_owned(),
+            Some("date") => "a date, YYYY-MM-DD".to_owned(),
+            Some("date-time") => "a date and time, ISO 8601".to_owned(),
+            _ => "text".to_owned(),
+        },
+    };
+    out.push_str(&format!(" ({kind})"));
+    match &prop["default"] {
+        Value::Null => {}
+        Value::String(d) => out.push_str(&format!(" · enter for {d}")),
+        d => out.push_str(&format!(" · enter for {d}")),
+    }
+    if !required && prop["default"].is_null() {
+        out.push_str(" · enter to skip");
+    }
+    out
+}
+
+fn choice_list(choices: &[(String, String)]) -> String {
+    choices
+        .iter()
+        .enumerate()
+        .map(|(i, (v, label))| if v == label { format!("{} {v}", i + 1) } else { format!("{} {label}", i + 1) })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `thor mcp list`, `trust`, `login` and `logout`.
 async fn mcp_command(cmd: McpCmd, cfg: &Config, cwd: &Path, p: Painter) -> anyhow::Result<()> {
     let mut trust = mcp::Trust::load_user();
     let loaded = mcp::load(&cfg.mcp_servers, Some(cwd), &trust);
@@ -833,6 +1296,47 @@ async fn mcp_command(cmd: McpCmd, cfg: &Config, cwd: &Path, p: Painter) -> anyho
         say!("{} {problem}", p.red("error:"));
     }
     match cmd {
+        McpCmd::Login { name } => {
+            let Some(entry) = loaded.entries.iter().find(|e| e.name == name) else {
+                anyhow::bail!("no MCP server named `{name}` (see `thor mcp list`)");
+            };
+            let Some(url) = entry.config.url.clone() else {
+                anyhow::bail!("`{name}` is a local (stdio) server; only HTTP servers log in");
+            };
+            let http = thor_core::http_client();
+            let Some(challenge) = mcp::oauth::challenge(&http, &url).await.map_err(anyhow::Error::msg)? else {
+                say_out!("{name} does not ask for a login");
+                return Ok(());
+            };
+            let back = mcp::oauth::Loopback::bind().await?;
+            let redirect = back.redirect_uri.clone();
+            let pending = mcp::oauth::begin(&http, &url, &challenge, entry.config.oauth.as_ref(), &redirect)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            say_out!("Open this link to log in to {name}:");
+            say_out!();
+            say_out!("{}", pending.authorize_url);
+            say_out!();
+            say_out!(
+                "{}",
+                p.dim(&format!(
+                    "waiting for the browser to come back to {redirect} · on another machine, paste the address it ended on here and press enter"
+                ))
+            );
+            let callback = tokio::select! {
+                r = back.wait() => r.map_err(anyhow::Error::msg)?,
+                line = pasted_line() => line,
+            };
+            mcp::oauth::finish(&http, &name, &pending, &callback).await.map_err(anyhow::Error::msg)?;
+            say_out!("logged in to {name}; its tools are offered from the next session on");
+        }
+        McpCmd::Logout { name } => {
+            if mcp::oauth::logout(&name) {
+                say_out!("forgot the login for {name}");
+            } else {
+                say_out!("no login saved for {name}");
+            }
+        }
         McpCmd::Trust => {
             let Some(u) = loaded.untrusted else {
                 let file = cwd.join(".mcp.json");
@@ -886,7 +1390,7 @@ async fn mcp_command(cmd: McpCmd, cfg: &Config, cwd: &Path, p: Painter) -> anyho
                     say_out!("    {}  {}", t.name, p.dim(&one_line(&t.description)));
                 }
             }
-            for w in &clients.warnings {
+            for w in &clients.warnings() {
                 say_out!("{}", p.dim(w));
             }
             if let Some(u) = untrusted {
@@ -1718,20 +2222,26 @@ fn panel_fields(agent: &Agent) -> Vec<prompt_ui::Field> {
         }
         b => Field::new("SANDBOX", format!("ON - {}", b.name()), Tone::Good),
     };
-    let mcp = match &agent.mcp {
-        None => Field::new("MCP", "NONE CONFIGURED", Tone::Plain),
-        Some(m) => {
-            let st = m.status();
-            let ok = st.iter().filter(|s| s.ok).count();
-            let tone = if ok == st.len() {
-                Tone::Good
-            } else {
-                Tone::Bad
-            };
-            Field::new("MCP", format!("{ok} OF {} SERVERS UP", st.len()), tone)
-        }
+    // One reading for every source of tools, with the first problem named.
+    let tally = agent.tools().tally();
+    let tone = if tally.all_ready() {
+        Tone::Good
+    } else if tally.down.is_empty() {
+        Tone::Busy
+    } else {
+        Tone::Bad
     };
-    vec![
+    // Short while all is well; the way to the details when it is not.
+    let tools = if tally.all_ready() {
+        Field::new("TOOLS", tally.reading(), tone)
+    } else {
+        Field::new("TOOLS", format!("{} · /tools lists them", tally.reading()), tone)
+    };
+    // Shown only when there is something to say, so the panel stays small:
+    // `/status` always lists both.
+    let secrets = (agent.secrets.count(&agent.session_id) > 0).then(|| secrets_field(agent));
+    let courier = Some(courier_reading(agent)).filter(|r| !r.starts_with("OFF")).map(|r| Field::new("COURIER", r, Tone::Plain));
+    let mut fields = vec![
         Field::new("MODEL", ep.model(), Tone::Plain),
         Field::new(
             "PROVIDER",
@@ -1744,9 +2254,135 @@ fn panel_fields(agent: &Agent) -> Vec<prompt_ui::Field> {
         Field::new("DIR", tilde(&agent.cwd), Tone::Plain),
         context_field(agent.usage.input_tokens, ep.context_window()),
         sandbox,
-        mcp,
-        Field::new("SESSION", agent.session_id.clone(), Tone::Plain),
+        tools,
+    ];
+    fields.extend(secrets);
+    fields.extend(courier);
+    fields.push(Field::new("SESSION", agent.session_id.clone(), Tone::Plain));
+    fields
+}
+
+/// How many secrets the session holds, and how long they last.
+fn secrets_reading(agent: &Agent) -> String {
+    match (agent.secrets.count(&agent.session_id), agent.secrets.kept()) {
+        (0, _) => "NONE IN SESSION · /secret set NAME adds one".into(),
+        (n, Kept::Keychain) => format!("{n} IN SESSION · values hidden from the model · /secret lists them"),
+        (n, Kept::Memory) => format!("{n} IN SESSION · in memory only, lost when thor stops"),
+    }
+}
+
+/// What courier may reach from this session.
+fn courier_reading(agent: &Agent) -> String {
+    let skills = thor_core::skills::discover(&agent.cwd, &agent.dirs);
+    let m = thor_core::tool::courier::manifest::load(&agent.courier, &agent.dirs, &skills).manifest;
+    let routes: usize = m.services.values().map(|s| s.routes.len()).sum();
+    let mut parts = Vec::new();
+    if routes > 0 {
+        parts.push(format!("{routes} ROUTE{} TO {}", if routes == 1 { "" } else { "S" }, m.services.keys().cloned().collect::<Vec<_>>().join(", ")));
+    }
+    if !m.hosts.is_empty() {
+        parts.push(format!("REQUESTS TO {}", m.hosts.join(", ")));
+    }
+    match &agent.listeners {
+        Some(l) => parts.push(l.reading(&agent.session_id)),
+        None if !m.listen.is_empty() => parts.push("NOT LISTENING - ports open in sessions run by thord (the web UI)".into()),
+        None => {}
+    }
+    if parts.is_empty() { "OFF - nothing declared under [courier]".into() } else { parts.join(" · ") }
+}
+
+fn secrets_field(agent: &Agent) -> prompt_ui::Field {
+    use prompt_ui::{Field, Tone};
+    let tone = match (agent.secrets.count(&agent.session_id), agent.secrets.kept()) {
+        (0, _) => Tone::Plain,
+        (_, Kept::Keychain) => Tone::Good,
+        (_, Kept::Memory) => Tone::Busy,
+    };
+    Field::new("SECRETS", secrets_reading(agent), tone)
+}
+
+/// What the screen shows while a secret is revealed.
+fn secret_overlay(p: Painter, name: &str, value: &str) -> Vec<String> {
+    vec![
+        format!("  {} {}", p.red_tag(" SECRET "), p.bold(name)),
+        String::new(),
+        format!("  {value}"),
+        String::new(),
+        format!("  {}", p.dim(thor_core::tool::secret::REVEAL_WARNING)),
     ]
+}
+
+/// `/secret …`: list, show, set, delete and keep the session's secrets.
+fn secret_cmd(p: Painter, host: &mut Cli, agent: &Agent, cfg: &Config, cmd: &str) {
+    use thor_core::tool::secret::Origin;
+    let (vault, session) = (&agent.secrets, agent.session_id.as_str());
+    let words: Vec<&str> = cmd.split_whitespace().skip(1).collect();
+    let missing = |name: &str| say!("{}", p.dim(&format!("  no secret named {name} in this session · /secret lists them")));
+    match words.as_slice() {
+        [] => {
+            let list = vault.list(session);
+            if list.is_empty() {
+                say!("{}", p.dim("  no secrets in this session · /secret set NAME adds one; the agent can make its own"));
+            }
+            for info in list {
+                say!("  {}", info.line());
+            }
+        }
+        ["show", name] => {
+            let Some(value) = vault.reveal(session, name) else { return missing(name) };
+            if host.screen.is_none() {
+                say!("{}", p.dim("  /secret show needs thor's full-screen terminal, so the value stays out of your scrollback"));
+                return;
+            }
+            host.set_state(prompt_ui::State::Showing((*name).to_owned()));
+            tui::set_overlay(secret_overlay(p, name, &value));
+            tokio::task::block_in_place(|| {
+                use crossterm::event::{Event, KeyCode};
+                while let Ok(ev) = tui::next_event() {
+                    if matches!(ev, Event::Key(k) if matches!(k.code, KeyCode::Enter | KeyCode::Esc)) {
+                        break;
+                    }
+                }
+            });
+            tui::clear_overlay();
+            host.set_state(prompt_ui::State::Ready);
+            say!("{}", p.dim(&format!("  secret {name} was shown and is hidden again")));
+        }
+        ["set", name] => {
+            if !host.can_take_over() {
+                say!("{}", p.dim("  /secret set needs a terminal to type the value on"));
+                return;
+            }
+            let typed = tokio::task::block_in_place(|| {
+                auth_ui::read_secret(p, &format!("Value of secret {name}"), "typed masked · enter saves · esc cancels")
+            });
+            let Ok(Some(value)) = typed else {
+                say!("{}", p.dim("  cancelled"));
+                return;
+            };
+            match vault.set(session, name, &value, Origin::User, true) {
+                Ok(info) => say!("  {}", info.line()),
+                Err(e) => say!("{} {e}", p.red("error:")),
+            }
+        }
+        ["delete", name] => match vault.delete(session, name) {
+            Ok(true) => say!("{}", p.dim(&format!("  secret {name} deleted"))),
+            Ok(false) => missing(name),
+            Err(e) => say!("{} {e}", p.red("error:")),
+        },
+        ["keep", name, endpoint] => {
+            let Some(value) = vault.reveal(session, name) else { return missing(name) };
+            if !cfg.names().any(|n| n == *endpoint) {
+                say!("{}", p.dim(&format!("  no endpoint named {endpoint} · /providers lists them")));
+                return;
+            }
+            match thor_core::auth::set(endpoint, &value) {
+                Ok(path) => say!("{}", p.dim(&format!("  secret {name} saved as the API key of {endpoint} in {}", tilde(&path)))),
+                Err(e) => say!("{} {e}", p.red("error:")),
+            }
+        }
+        _ => say!("{}", p.dim("  usage: /secret · /secret show NAME · /secret set NAME · /secret delete NAME · /secret keep NAME ENDPOINT")),
+    }
 }
 
 fn status_lines(agent: &Agent, cfg_path: Option<&Path>) -> Vec<(String, String)> {
@@ -1859,6 +2495,9 @@ fn status_lines(agent: &Agent, cfg_path: Option<&Path>) -> Vec<(String, String)>
             ),
         ),
         ("MCP".into(), mcp),
+        ("tools".into(), format!("{} · /tools lists them", agent.tools().tally().reading())),
+        ("secrets".into(), secrets_reading(agent)),
+        ("courier".into(), courier_reading(agent)),
         (
             "config".into(),
             cfg_path.map(tilde).unwrap_or_else(|| "none found".into()),
@@ -1884,6 +2523,8 @@ struct Cli {
     /// Permission answers typed in the full-screen UI's box.
     answers: mpsc::UnboundedReceiver<String>,
     answer_tx: mpsc::UnboundedSender<String>,
+    /// Running tool calls by id, as shown: for progress notes.
+    calls: HashMap<String, String>,
     /// Description of each running `task` call, by call id.
     tasks: std::collections::HashMap<String, String>,
     /// Prompts sent this run, for up/down recall.
@@ -1938,6 +2579,7 @@ impl Cli {
             answers,
             answer_tx,
             tasks: Default::default(),
+            calls: Default::default(),
             history: Vec::new(),
             fields: Vec::new(),
             state: prompt_ui::State::Ready,
@@ -2035,6 +2677,7 @@ impl Cli {
 
     /// Re-read every panel reading from the agent.
     fn refresh(&mut self, agent: &Agent) {
+        prompt_ui::set_extra_commands(prompt_commands(agent));
         self.sync_holding();
         self.window = agent.endpoint.context_window();
         self.fields = vec![self.holding.field()];
@@ -2199,6 +2842,91 @@ impl Cli {
     }
 
     /// Wait for an answer typed in the full-screen UI's box.
+    /// One line from the user in the middle of a turn: typed in the box of
+    /// the full-screen UI, else at `prompt` on the terminal.
+    async fn answer_line(&mut self, prompt: &str) -> Option<String> {
+        if self.screen.is_some() {
+            tui::ask_begin();
+            let line = self.answers.recv().await;
+            if let Some(l) = &line {
+                say!("        {} {}", self.p.red("›"), l.trim());
+            }
+            return line;
+        }
+        eprint!("        {prompt} {} ", self.p.red("›"));
+        let _ = std::io::stderr().flush();
+        self.next_line().await
+    }
+
+    /// Put a tool's question to the user: a link to open, or a form asked
+    /// one field at a time.
+    async fn question(&mut self, q: &Elicit) -> Elicited {
+        use thor_core::events::ElicitAction;
+        let p = self.p;
+        let answered = |action| Elicited { action, content: None };
+        let mut lines = q.message.lines();
+        say!("  {} {}: {}", p.red("ask  "), q.source, lines.next().unwrap_or(""));
+        for l in lines {
+            say!("        {l}");
+        }
+        let schema = match &q.mode {
+            ElicitMode::Url { url } => {
+                say!("{}", p.dim("        it wants you to open this link (thor does not open it):"));
+                say!();
+                say!("        {url}");
+                say!();
+                loop {
+                    say!("{}", p.dim("        a agree · d decline"));
+                    match self.answer_line("a agree  d decline").await.as_deref().map(str::trim) {
+                        None => return Elicited::cancel(),
+                        Some("a" | "y" | "yes") => return answered(ElicitAction::Accept),
+                        Some("d" | "n" | "no") => return answered(ElicitAction::Decline),
+                        Some(_) => {}
+                    }
+                }
+            }
+            ElicitMode::Form { schema } => schema,
+        };
+        let required: Vec<&str> = schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let empty = serde_json::Map::new();
+        let props = schema["properties"].as_object().unwrap_or(&empty);
+        // Required fields first.
+        let mut names: Vec<&String> = props.keys().collect();
+        names.sort_by_key(|n| !required.contains(&n.as_str()));
+        say!("{}", p.dim("        /decline refuses to answer · ctrl-c stops the turn"));
+        let mut content = serde_json::Map::new();
+        for name in names {
+            let prop = &props[name];
+            let must = required.contains(&name.as_str());
+            let asking = field_question(name, prop, must);
+            loop {
+                say!("        {asking}");
+                let Some(line) = self.answer_line(name).await else { return Elicited::cancel() };
+                let line = line.trim();
+                if line == "/decline" {
+                    return answered(ElicitAction::Decline);
+                }
+                if line.is_empty() {
+                    if !prop["default"].is_null() {
+                        content.insert(name.clone(), prop["default"].clone());
+                    } else if must {
+                        say!("{}", p.dim("        this one is needed"));
+                        continue;
+                    }
+                    break;
+                }
+                match field_value(prop, line) {
+                    Ok(v) => {
+                        content.insert(name.clone(), v);
+                        break;
+                    }
+                    Err(why) => say!("{}", p.dim(&format!("        {why}"))),
+                }
+            }
+        }
+        Elicited { action: ElicitAction::Accept, content: Some(Value::Object(content)) }
+    }
+
     async fn ask_in_box(&mut self, ask: &Ask) -> Decision {
         let p = self.p;
         say!(
@@ -2245,14 +2973,16 @@ impl Host for Cli {
                 ..
             } => {
                 self.end_text();
+                self.calls.insert(call_id.clone(), thor_core::tool::short(&tool).to_owned());
                 if tool == thor_core::subagent::TOOL {
                     self.tasks.insert(call_id, summary.clone());
                 }
                 self.set_state(prompt_ui::State::Tool(tool.clone()));
-                say!("  {} {}", p.red(&format!("{tool:<5}")), one_line(&summary));
+                say!("  {} {}", p.red(&format!("{:<5}", thor_core::tool::short(&tool))), one_line(&summary));
                 tui::render_now();
             }
-            EventKind::ToolResult { ok, summary, .. } => {
+            EventKind::ToolResult { call_id, ok, summary, .. } => {
+                self.calls.remove(&call_id);
                 let s = format!("        {}", one_line(&summary));
                 say!("{}", if ok { p.dim(&s) } else { p.red(&s) });
                 self.set_state(prompt_ui::State::Thinking);
@@ -2287,6 +3017,13 @@ impl Host for Cli {
                 self.end_text();
                 say!("{} {message}", p.red("error:"));
             }
+            EventKind::Notice { text } => {
+                self.end_text();
+                say!("{}", p.dim(&format!("  {text}")));
+            }
+            EventKind::SecretShown { name, .. } => {
+                say!("{}", p.dim(&format!("        secret {name} was shown on your screen, not to the model")));
+            }
             EventKind::Compacted {
                 before_tokens,
                 after_messages,
@@ -2315,6 +3052,56 @@ impl Host for Cli {
             }
             _ => {}
         }
+    }
+
+    fn elicit(&mut self, question: Elicit) -> BoxFuture<'_, Elicited> {
+        Box::pin(async move {
+            self.end_text();
+            if !self.interactive {
+                say!(
+                    "{}",
+                    self.p.dim(&format!("        {} has a question; cancelled: no terminal to answer on", question.source))
+                );
+                return Elicited::cancel();
+            }
+            self.set_state(prompt_ui::State::Question(question.source.clone()));
+            let answer = self.question(&question).await;
+            tui::ask_end();
+            self.set_state(prompt_ui::State::Thinking);
+            answer
+        })
+    }
+
+    fn reveal(&mut self, secret: thor_core::tool::secret::Reveal) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            // Only on thor's own screen: anywhere else the value would stay
+            // in a scrollback or a redirected file.
+            if self.screen.is_none() {
+                return false;
+            }
+            self.end_text();
+            self.set_state(prompt_ui::State::Showing(secret.name.clone()));
+            tui::set_overlay(secret_overlay(self.p, &secret.name, &secret.value));
+            // Hidden again even when ctrl-c drops the turn mid-wait.
+            struct Hide;
+            impl Drop for Hide {
+                fn drop(&mut self) {
+                    tui::ask_end();
+                    tui::clear_overlay();
+                }
+            }
+            let hide = Hide;
+            tui::ask_begin();
+            let hidden = self.answers.recv().await.is_some();
+            drop(hide);
+            self.set_state(prompt_ui::State::Thinking);
+            hidden
+        })
+    }
+
+    fn progress(&mut self, call_id: &str, note: &str) {
+        let tool = self.calls.get(call_id).cloned().unwrap_or_else(|| "a tool".to_owned());
+        self.set_state(prompt_ui::State::Tool(format!("{tool} · {}", one_line(note))));
     }
 
     fn ask(&mut self, ask: Ask) -> BoxFuture<'_, Decision> {
@@ -2438,6 +3225,66 @@ fn one_line(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn offered() -> Vec<(String, mcp::Prompt)> {
+        let arg = |name: &str, required: bool| mcp::PromptArg { name: name.into(), description: String::new(), required };
+        vec![(
+            "notes".to_owned(),
+            mcp::Prompt { name: "summarize".into(), description: "Summarize a file.".into(), arguments: vec![arg("path", true), arg("style", false)] },
+        )]
+    }
+
+    #[test]
+    fn server_prompts_take_words_and_named_arguments() {
+        let o = offered();
+        let args = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<_, _>>();
+        let ok = |cmd: &str| prompt_call(cmd, &o).unwrap().unwrap();
+        assert_eq!(ok("notes:summarize README.md"), ("notes".into(), "summarize".into(), args(&[("path", "README.md")])));
+        // The last argument takes the rest of the line.
+        assert_eq!(ok("notes:summarize a.md in three lines").2, args(&[("path", "a.md"), ("style", "in three lines")]));
+        assert_eq!(ok("notes:summarize style=short a.md").2, args(&[("path", "a.md"), ("style", "short")]));
+        // A word with `=` that names no argument is a value.
+        assert_eq!(ok("notes:summarize x=1.md").2, args(&[("path", "x=1.md")]));
+        let usage = prompt_call("notes:summarize", &o).unwrap().unwrap_err();
+        assert!(usage.contains("needs path") && usage.contains("<path> [style]"), "{usage}");
+        // Not a prompt any server offers: left for the command dispatcher.
+        assert!(prompt_call("notes:other x", &o).is_none());
+        assert!(prompt_call("models opus", &o).is_none());
+        assert!(prompt_call("Users/me/a:b.png", &o).is_none());
+    }
+
+    #[test]
+    fn form_answers_become_the_values_the_schema_asks_for() {
+        assert_eq!(field_value(&json!({"type": "string"}), " octocat "), Ok(json!("octocat")));
+        assert_eq!(field_value(&json!({"type": "boolean"}), "Y"), Ok(json!(true)));
+        assert_eq!(field_value(&json!({"type": "boolean"}), "no"), Ok(json!(false)));
+        assert!(field_value(&json!({"type": "boolean"}), "maybe").is_err());
+        assert_eq!(field_value(&json!({"type": "integer"}), "42"), Ok(json!(42)));
+        assert!(field_value(&json!({"type": "integer"}), "4.2").is_err());
+        assert_eq!(field_value(&json!({"type": "number"}), "4.5"), Ok(json!(4.5)));
+        assert!(field_value(&json!({"type": "number"}), "nan").is_err());
+        // Choices by value, by label or by number.
+        let seat = json!({"type": "string", "enum": ["window", "aisle"]});
+        assert_eq!(field_value(&seat, "aisle"), Ok(json!("aisle")));
+        assert_eq!(field_value(&seat, "1"), Ok(json!("window")));
+        assert!(field_value(&seat, "middle").is_err());
+        let titled = json!({"type": "string", "oneOf": [{"const": "sea", "title": "Sea view"}, {"const": "city", "title": "City view"}]});
+        assert_eq!(field_value(&titled, "City view"), Ok(json!("city")));
+        let many = json!({"type": "array", "items": {"type": "string", "enum": ["a", "b", "c"]}});
+        assert_eq!(field_value(&many, "a, 3"), Ok(json!(["a", "c"])));
+        assert!(field_value(&many, "a, z").is_err());
+    }
+
+    #[test]
+    fn form_questions_say_what_to_type() {
+        let q = field_question("age", &json!({"type": "integer", "title": "Your age", "description": "In years."}), true);
+        assert_eq!(q, "Your age - In years. (a whole number)");
+        let q = field_question("seat", &json!({"type": "string", "enum": ["window", "aisle"], "default": "aisle"}), false);
+        assert_eq!(q, "seat (one of: 1 window, 2 aisle) · enter for aisle");
+        let q = field_question("view", &json!({"type": "string", "oneOf": [{"const": "sea", "title": "Sea view"}]}), false);
+        assert_eq!(q, "view (one of: 1 Sea view) · enter to skip");
+        assert_eq!(field_question("mail", &json!({"type": "string", "format": "email"}), true), "mail (an email address)");
+    }
 
     #[test]
     fn wrap_words_keeps_lines_within_width() {

@@ -147,12 +147,20 @@ removes the effort (the model decides). Effort must be one of the endpoint's
 ## Permissions
 
 `GET /api/permissions` returns the ordered rules. The last matching rule wins.
-`action` is `allow`, `ask` or `deny`; `pattern` is `tool(glob)`, e.g. `bash(cargo *)`.
-Without a permissions file the defaults allow `read`, `glob`, `grep` and `skill`
-(whose subject is the skill name) and ask about everything else.
+`action` is `allow`, `ask` or `deny`; `pattern` is `tool(glob)`: a glob over
+tool ids and a glob over the call's subject, e.g. `shell.sandboxed(cargo *)`,
+`fs.write(src/*)`, `mcp.github.*(*)`, `courier.github.*(*)`. Tool ids are
+`fs.read`, `fs.write`, `fs.edit`, `fs.glob`, `fs.grep`, `shell.sandboxed`,
+`shell.user`, `skill.<name>`, `mcp.<server>.<tool>`, `courier.<service>.<route>`,
+`courier.request`, `courier.listen`, `secret.<op>` and `agent.task`. Rules
+written before tools had ids still load (`bash` is `shell.sandboxed`, `read` is
+`fs.read`, `mcp__s__t` is `mcp.s.t`, `skill(pdf)` is `skill.pdf(*)`); the
+response shows them in today's form. Without a permissions file the defaults
+allow reading (`fs.read`, `fs.glob`, `fs.grep`), loading skills, the session's
+own secret store, and `courier.inbox` / `reply` / `close`; everything else asks.
 
 ```json
-{ "source": "/Users/me/.config/thor/permissions.toml", "rules": [ { "action": "ask", "pattern": "bash(*)" } ] }
+{ "source": "/Users/me/.config/thor/permissions.toml", "rules": [ { "action": "ask", "pattern": "shell.sandboxed(*)" } ] }
 ```
 
 ## MCP servers
@@ -204,6 +212,50 @@ the subject is the full tool name (`mcp__github__get_issue(*)`, or
 `mcp(mcp__github__*)` for a whole server), and with no matching rule the user
 is asked.
 
+## Secrets
+
+A session can hold secrets the agent uses by name and never reads: thor puts
+the value in at the last moment (`${secret:NAME}` in `fs.write` / `fs.edit`
+content, MCP arguments and courier calls; `"secrets": ["NAME"]` on a shell
+call, as `$THOR_SECRET_NAME`) and replaces it with `[secret:NAME]` in every
+tool result, event and transcript. A value the user pastes into a message is
+replaced with its reference before the model sees it (a `notice` says so).
+Values shorter than 8 characters are kept and usable but not hidden.
+
+| Method | Path | Body | Returns |
+|---|---|---|---|
+| GET | `/api/sessions/:id/secrets` | | `{ "kept": "keychain" \| "memory", "secrets": [Info] }`; never values |
+| GET | `/api/sessions/:id/secrets/:name` | | `{ "name", "value" }`, holder only (`409` otherwise), `Cache-Control: no-store` |
+| PUT | `/api/sessions/:id/secrets/:name` | `{ "value": string }` | `Info`; `400` for a bad name or an empty value; holder only |
+| DELETE | `/api/sessions/:id/secrets/:name` | | `204`, `404`; holder only |
+
+`Info` is `name`, `length` (characters), `by` (`generated`, `model` or
+`user`; `generated` adds `alphabet` and `bits`), `created`, `uses`
+(`[{ "tool", "at" }]`) and `short`. Secrets are stored encrypted
+(XChaCha20-Poly1305) beside the session, in `<id>.secrets`. `kept` says where
+the key is: the macOS Keychain, or thord's memory, in which case they are
+gone when thord stops.
+
+## Courier
+
+Courier is thor's HTTP connector. What it may do is declared in `[courier]`
+of `thor.toml`, `~/.config/thor/courier.toml`, or a skill's `courier.toml`
+(see `docs/porting.md`): each route is a tool `courier.<service>.<route>`,
+and `courier.request` reaches only the listed `hosts`. Redirects are not
+followed. `${key:NAME}` in a manifest is read from the key store
+(`thor auth set NAME`) and never shown to the model.
+
+Sessions run by thord can also receive requests: `courier.listen` opens a
+port (loopback unless a `[[courier.listen]]` entry says otherwise), checks
+each request (path, size, HMAC signature when `verify` is set) before the
+model can see it, and queues what passes for `courier.inbox`. The sender is
+answered by `courier.reply`, or with `202` after 8 seconds. Ports belong to
+the session and stay open when another device claims it.
+
+`GET /api/sessions/:id/courier` returns `{ "reading": "LISTENING :8787
+(loopback) · 3 waiting" | "OFF", "listeners": [{ "port", "bind",
+"loopback", "verified", "waiting", "received", "rejected" }] }`.
+
 ## Sessions
 
 Session object:
@@ -236,7 +288,7 @@ in a terminal), `web` (this API) or `acp` (an editor). `model` is the model it
 last used, empty if unknown.
 
 `state` is `idle` (waiting for a message), `running`, `waiting` (a permission
-request is open), `stopped` or `error`. A session another interface is running
+request or a tool's question is open), `stopped` or `error`. A session another interface is running
 shows `running` here too.
 
 Messages, permission answers, `stop`, `endpoint` and `compact` need the
@@ -254,6 +306,7 @@ is cut off (above). A `409` without `holder` means a turn is already running.
 | POST | `/api/sessions/:id/messages` | `{ "text": string }` | `202`, `409` if held elsewhere or running |
 | POST | `/api/sessions/:id/endpoint` | `{ "endpoint": string }` | `200 Session`, `400` unknown name, `409` if held elsewhere or running |
 | POST | `/api/sessions/:id/permissions/:request_id` | `{ "decision": "allow_once" \| "allow_always" \| "deny" }` | `204`, `409` if held elsewhere |
+| POST | `/api/sessions/:id/questions/:request_id` | `{ "action": "accept" \| "decline" \| "cancel", "content"?: { field: value } }` | `204`, `400` if `content` is not an object, `404` if no such question is open, `409` if held elsewhere |
 | POST | `/api/sessions/:id/stop` | | `204`, `409` if held elsewhere |
 | POST | `/api/sessions/:id/compact` | | `202`, `409` if held elsewhere or running, `400` if too short to compact |
 | GET | `/api/sessions/:id/events?after=N&client=ID` | | SSE stream |
@@ -301,6 +354,15 @@ questions are ordinary `permission_request` events (answered with the usual
 and `call_id` is `<task call_id>/<subagent call_id>`. Questions are asked one
 at a time; "always allow" applies to the parent session too.
 
+A tool can ask the user something in the middle of a call (an MCP server's
+elicitation). The session goes to `waiting` and an `elicitation` event carries
+the question; answer it with `POST .../questions/:request_id`. `content` is
+sent only with `accept` on a `form` question, with one value per field of
+`schema` in the field's own type. For a `url` question the user opens the link
+themselves (thor never does) and `accept` means they agreed to. Stopping the
+turn cancels open questions. A subagent's questions arrive the same way, with
+`source` prefixed by `[<description>]`.
+
 ## Events
 
 The SSE stream sends one event per `data:` line, as JSON. `seq` increases by
@@ -323,6 +385,10 @@ Every event has `seq`, `at` and `type`. Types:
 | `tool_result` | `call_id`, `ok` (bool), `summary` (e.g. `ok · 38 passed`), `output` (string, truncated to 8 KB) |
 | `permission_request` | `request_id`, `call_id`, `tool`, `summary`, `rule` (matching pattern or null), `always_pattern` (what "always allow" would add) |
 | `permission_decision` | `request_id`, `decision` |
+| `elicitation` | `request_id`, `call_id`, `source` (who asks, e.g. `mcp github`), `message`, `mode` (`form` or `url`), `schema` (form: a flat JSON Schema of strings, numbers, booleans and choices), `url` (url) |
+| `secret_shown` | `call_id`, `name`: the agent asked to show a secret to the user. The value is not in the event; the holder's client fetches it with `GET .../secrets/:name` and shows it outside the feed |
+| `notice` | `text`: something for the user that is not part of the conversation, e.g. `1 secret removed from your message` |
+| `elicitation_result` | `request_id`, `action` (`accept`, `decline` or `cancel`; the answer itself is not recorded) |
 | `usage` | `input_tokens`, `output_tokens` (session totals) |
 | `endpoint_changed` | `endpoint` |
 | `turn_done` | `stop_reason` (`end_turn`, `stopped`, `max_turns`) |

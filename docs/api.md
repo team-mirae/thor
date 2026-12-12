@@ -63,6 +63,8 @@ pick one by `name`; they never send a URL.
 
 `GET /api/permissions` returns the ordered rules. The last matching rule wins.
 `action` is `allow`, `ask` or `deny`; `pattern` is `tool(glob)`, e.g. `bash(cargo *)`.
+Without a permissions file the defaults allow `read`, `glob`, `grep` and `skill`
+(whose subject is the skill name) and ask about everything else.
 
 ```json
 { "source": "/Users/me/.config/thor/permissions.toml", "rules": [ { "action": "ask", "pattern": "bash(*)" } ] }

@@ -12,6 +12,8 @@ use std::path::PathBuf;
 pub const MAX_TURNS: usize = 50;
 /// Most bytes of tool output carried in a `tool_result` event.
 pub const EVENT_OUTPUT_MAX: usize = 8 * 1024;
+/// Most times Stop hooks can keep one user turn going.
+pub const STOP_HOOK_MAX: usize = 3;
 
 /// A permission question for the user.
 #[derive(Debug, Clone)]
@@ -37,6 +39,12 @@ pub struct Agent {
     pub history: Vec<Message>,
     /// Session totals.
     pub usage: Usage,
+    /// Passed to hooks as `session_id`.
+    pub session_id: String,
+    /// Where user-level instructions, skills and hooks are read from.
+    pub dirs: crate::Dirs,
+    /// Reloaded from the settings files at the start of each turn.
+    hooks: crate::hooks::Hooks,
     next_request: u64,
 }
 
@@ -54,9 +62,30 @@ pub fn system_prompt(cwd: &std::path::Path) -> String {
     )
 }
 
+/// [`system_prompt`] plus project instructions (AGENTS.md / CLAUDE.md) and
+/// the list of available skills.
+pub fn full_system_prompt(cwd: &std::path::Path, dirs: &crate::Dirs, skills: &[crate::skills::Skill]) -> String {
+    system_prompt(cwd) + &crate::instructions::load(cwd, dirs) + &crate::skills::section(skills)
+}
+
 impl Agent {
     pub fn new(http: reqwest::Client, endpoint: Endpoint, cwd: PathBuf, rules: Rules) -> Self {
-        Self { http, endpoint, cwd, rules, history: Vec::new(), usage: Usage::default(), next_request: 1 }
+        Self {
+            http,
+            endpoint,
+            cwd,
+            rules,
+            history: Vec::new(),
+            usage: Usage::default(),
+            session_id: String::new(),
+            dirs: crate::Dirs::from_env(),
+            hooks: Default::default(),
+            next_request: 1,
+        }
+    }
+
+    fn hook_ctx(&self) -> crate::hooks::Ctx<'_> {
+        crate::hooks::Ctx { session_id: &self.session_id, cwd: &self.cwd }
     }
 
     /// Make the history valid after a turn was stopped part-way: every tool
@@ -99,10 +128,26 @@ impl Agent {
     /// and returned. Dropping the future stops the turn; call [`repair`] after.
     pub async fn run(&mut self, text: &str, host: &mut dyn Host) -> Result<StopReason, String> {
         self.repair();
+        self.hooks = crate::hooks::Hooks::load(&self.cwd, &self.dirs);
+        let submit = self.hooks.user_prompt_submit(self.hook_ctx(), text).await;
         host.emit(EventKind::UserMessage { text: text.to_owned() });
-        self.push_user(vec![Block::Text { text: text.to_owned() }]);
-        let specs = crate::tools::specs();
-        let system = system_prompt(&self.cwd);
+        if let Some(reason) = submit.blocked {
+            let message = format!("Prompt blocked by a UserPromptSubmit hook: {reason}");
+            host.emit(EventKind::Error { message: message.clone() });
+            return Err(message);
+        }
+        let mut blocks = vec![Block::Text { text: text.to_owned() }];
+        if !submit.context.is_empty() {
+            blocks.push(Block::Text { text: format!("<user-prompt-submit-hook>\n{}\n</user-prompt-submit-hook>", submit.context) });
+        }
+        self.push_user(blocks);
+        let skills = crate::skills::discover(&self.cwd, &self.dirs);
+        let mut specs = crate::tools::specs();
+        if !skills.is_empty() {
+            specs.push(crate::skills::spec());
+        }
+        let system = full_system_prompt(&self.cwd, &self.dirs, &skills);
+        let mut stop_continues = 0;
 
         for _ in 0..MAX_TURNS {
             let out = provider::stream_turn(&self.http, &self.endpoint, &system, &self.history, &specs, |s| {
@@ -135,6 +180,11 @@ impl Agent {
             }
             self.history.push(Message { role: Role::Assistant, content: out.content });
             if calls.is_empty() {
+                if let Some(text) = self.stop_feedback(&mut stop_continues).await {
+                    host.emit(EventKind::UserMessage { text: text.clone() });
+                    self.push_user(vec![Block::Text { text }]);
+                    continue;
+                }
                 return Ok(StopReason::EndTurn);
             }
 
@@ -148,6 +198,17 @@ impl Agent {
         Ok(StopReason::MaxTurns)
     }
 
+    /// Run the Stop hooks; `Some` is feedback to continue the turn with, at
+    /// most [`STOP_HOOK_MAX`] times per turn.
+    async fn stop_feedback(&self, continues: &mut usize) -> Option<String> {
+        if *continues >= STOP_HOOK_MAX {
+            return None;
+        }
+        let reason = self.hooks.stop(self.hook_ctx(), *continues > 0).await.blocked?;
+        *continues += 1;
+        Some(format!("Stop hook feedback:\n{reason}"))
+    }
+
     async fn call(&mut self, id: &str, tool: &str, input: &serde_json::Value, host: &mut dyn Host) -> crate::tools::Outcome {
         let summary = crate::tools::call_summary(tool, input);
         host.emit(EventKind::ToolCall {
@@ -156,6 +217,21 @@ impl Agent {
             summary: summary.clone(),
             input: input.clone(),
         });
+
+        if let Some(reason) = self.hooks.pre_tool_use(self.hook_ctx(), tool, input).await.blocked {
+            let outcome = crate::tools::Outcome {
+                ok: false,
+                summary: "blocked by hook".into(),
+                output: format!("Blocked by a PreToolUse hook: {reason}"),
+            };
+            host.emit(EventKind::ToolResult {
+                call_id: id.to_owned(),
+                ok: false,
+                summary: outcome.summary.clone(),
+                output: outcome.output.clone(),
+            });
+            return outcome;
+        }
 
         let subject = permissions::subject(tool, input);
         let (action, rule) = self.rules.check(tool, &subject);
@@ -191,10 +267,20 @@ impl Agent {
             }
         };
 
-        let outcome = match refused {
+        let ran = refused.is_none();
+        let mut outcome = match refused {
             Some(msg) => crate::tools::Outcome { ok: false, summary: "denied".into(), output: msg },
+            None if tool == "skill" => crate::skills::run(input, &self.cwd, &self.dirs),
             None => crate::tools::run(tool, input, &self.cwd).await,
         };
+        if ran {
+            let post = self.hooks.post_tool_use(self.hook_ctx(), tool, input, outcome.ok, &outcome.output).await;
+            for (label, text) in [("PostToolUse hook", post.blocked.unwrap_or_default()), ("PostToolUse hook context", post.context)] {
+                if !text.is_empty() {
+                    outcome.output.push_str(&format!("\n\n{label}: {text}"));
+                }
+            }
+        }
         host.emit(EventKind::ToolResult {
             call_id: id.to_owned(),
             ok: outcome.ok,
@@ -212,7 +298,9 @@ mod tests {
 
     fn agent() -> Agent {
         let ep = Endpoint { api_key_env: Some("THOR_TEST_NO_SUCH_KEY".into()), ..Endpoint::new("x", "http://127.0.0.1:9", Protocol::Anthropic) };
-        Agent::new(reqwest::Client::new(), ep, std::env::temp_dir(), Rules::new(permissions::default_rules(), None).unwrap())
+        let mut a = Agent::new(reqwest::Client::new(), ep, std::env::temp_dir(), Rules::new(permissions::default_rules(), None).unwrap());
+        a.dirs = crate::Dirs::none();
+        a
     }
 
     struct Rec(Vec<EventKind>, Decision);
@@ -261,5 +349,20 @@ mod tests {
         assert!(o.ok, "{o:?}");
         assert_eq!(a.rules.check("bash", "echo again").0, Action::Allow);
         assert!(h.0.iter().any(|e| matches!(e, EventKind::PermissionRequest { always_pattern, .. } if always_pattern == "bash(echo *)")));
+    }
+
+    #[tokio::test]
+    async fn hooks_gate_tool_calls() {
+        let mut a = agent();
+        a.hooks = crate::hooks::Hooks::from_settings(&serde_json::json!({"hooks": {
+            "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo 'no shell' >&2; exit 2"}]}],
+            "PostToolUse": [{"matcher": "Read", "hooks": [{"type": "command", "command": "echo 'looked' >&2; exit 2"}]}]
+        }}));
+        let mut h = Rec(vec![], Decision::AllowOnce);
+        let o = a.call("c1", "bash", &serde_json::json!({"command":"echo hi"}), &mut h).await;
+        assert!(!o.ok && o.output.contains("no shell"), "{o:?}");
+        assert!(!h.0.iter().any(|e| matches!(e, EventKind::PermissionRequest { .. })));
+        let o = a.call("c2", "read", &serde_json::json!({"path":"/nonexistent-thor-file"}), &mut h).await;
+        assert!(o.output.contains("PostToolUse hook: looked"), "{o:?}");
     }
 }

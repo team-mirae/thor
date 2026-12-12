@@ -358,7 +358,8 @@ impl Server {
             eprintln!("thor acp: MCP servers are not supported; ignoring them");
         }
         let id = format!("sess_{}", self.next_session.fetch_add(1, Ordering::Relaxed));
-        let agent = Agent::new(self.http.clone(), self.endpoint.clone(), cwd, self.rules.clone());
+        let mut agent = Agent::new(self.http.clone(), self.endpoint.clone(), cwd, self.rules.clone());
+        agent.session_id = id.clone();
         let session = Session { agent: Arc::new(tokio::sync::Mutex::new(agent)), cancel: Mutex::new(None) };
         lock(&self.sessions).insert(id.clone(), Arc::new(session));
         Ok(json!({"sessionId": id}))

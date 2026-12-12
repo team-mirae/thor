@@ -55,10 +55,11 @@ struct File {
     rules: Vec<Rule>,
 }
 
-/// Rules used when the user has no permissions file: reading is allowed,
-/// everything that changes or runs something is asked about.
+/// Rules used when the user has no permissions file: reading (including
+/// loading skills) is allowed, everything that changes or runs something is
+/// asked about.
 pub fn default_rules() -> Vec<Rule> {
-    ["read(*)", "glob(*)", "grep(*)"]
+    ["read(*)", "glob(*)", "grep(*)", "skill(*)"]
         .into_iter()
         .map(|p| Rule { action: Action::Allow, pattern: p.into() })
         .collect()
@@ -154,6 +155,7 @@ pub fn subject(tool: &str, input: &Value) -> String {
         "bash" => "command",
         "read" | "write" | "edit" => "path",
         "glob" | "grep" => "pattern",
+        "skill" => "name",
         _ => "",
     };
     input[key].as_str().unwrap_or_default().to_owned()

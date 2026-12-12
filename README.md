@@ -28,6 +28,10 @@ thor runs an agent against any model provider you configure. It has two entry po
 - **Per-user base URL.** On a thord server, each end user can set their own base URL for a provider in their account settings, separate from the operator's server config.
 - **Auth is the operator's.** thord ships one auth module: a stub that allows every request. Operators who need real auth fill it in.
 - **Startup self-test.** When thord starts, it probes itself without valid credentials and warns if anything looks off, such as an unauthenticated request getting through. The checks are fixed rules in code. No model decides.
+- **Claude Code-compatible extensibility.** Existing project setups work as they are:
+  - *Instructions:* `AGENTS.md` (or else `CLAUDE.md`) from the working directory up to the git root, plus `~/.config/thor/AGENTS.md`, go into the system prompt, capped at 32 KB.
+  - *Skills:* `SKILL.md` directories in `.claude/skills`, `.thor/skills`, `~/.claude/skills` and `~/.config/thor/skills` are listed by name and description; the model loads one with the read-only `skill` tool.
+  - *Hooks:* `hooks` in `.claude/settings.json`, `.thor/settings.json`, `~/.claude/settings.json` and `~/.config/thor/settings.json` run for `PreToolUse`, `PostToolUse`, `UserPromptSubmit` and `Stop`, with Claude Code's stdin JSON, exit codes and tool names (`Bash`, `Read`, …).
 - **Terminal colour.** The CLI uses the widest colour depth the terminal supports, and approximates the brand colours to the nearest available colour below that.
 
 ## Setting up a provider

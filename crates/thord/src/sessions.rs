@@ -57,7 +57,8 @@ pub struct Session {
 }
 
 impl Session {
-    fn new(meta: Meta, events: Vec<Event>, agent: Agent, dir: PathBuf) -> Arc<Self> {
+    fn new(meta: Meta, events: Vec<Event>, mut agent: Agent, dir: PathBuf) -> Arc<Self> {
+        agent.session_id = meta.id.clone();
         let (tx, _) = broadcast::channel(1024);
         Arc::new(Self {
             meta: Mutex::new(meta),

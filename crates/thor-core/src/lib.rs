@@ -4,11 +4,14 @@ pub mod agent;
 pub mod auth;
 pub mod config;
 pub mod events;
+pub mod hooks;
+pub mod instructions;
 pub mod permissions;
 pub mod provider;
 pub mod sandbox;
 pub mod selftest;
 pub mod setup;
+pub mod skills;
 pub mod sse;
 pub mod term;
 pub mod tools;
@@ -27,6 +30,29 @@ pub fn http_client() -> reqwest::Client {
 /// The user's home directory from `$HOME`.
 pub fn home_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("HOME").filter(|h| !h.is_empty()).map(Into::into)
+}
+
+/// The user-level directories thor reads extensions from: `~` (for
+/// `~/.claude`) and thor's config directory (`~/.config/thor`). Injectable so
+/// tests never touch the real home directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Dirs {
+    pub home: Option<std::path::PathBuf>,
+    pub config: Option<std::path::PathBuf>,
+}
+
+impl Dirs {
+    /// From `$HOME`; the config directory is `~/.config/thor`.
+    pub fn from_env() -> Self {
+        let home = home_dir();
+        let config = home.as_ref().map(|h| h.join(".config/thor"));
+        Self { home, config }
+    }
+
+    /// No user-level directories (for tests).
+    pub fn none() -> Self {
+        Self::default()
+    }
 }
 
 /// Current time as an RFC 3339 UTC string, e.g. `2026-12-12T05:04:00Z`.

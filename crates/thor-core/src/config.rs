@@ -3,15 +3,33 @@
 //! Base URLs are set by the operator only. Users pick an endpoint by name
 //! (e.g. `Provider`, `pxpipe`, `proxy-test`); they never supply a URL.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 /// Wire protocol an endpoint speaks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
     Anthropic,
     Openai,
+}
+
+impl Protocol {
+    /// Model used when the operator does not set one.
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Protocol::Anthropic => "claude-sonnet-5-5",
+            Protocol::Openai => "gpt-5",
+        }
+    }
+
+    /// Environment variable read for the API key when the operator does not name one.
+    pub fn default_key_env(self) -> &'static str {
+        match self {
+            Protocol::Anthropic => "ANTHROPIC_API_KEY",
+            Protocol::Openai => "OPENAI_API_KEY",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -21,6 +39,66 @@ pub struct Endpoint {
     pub name: String,
     pub base_url: String,
     pub protocol: Protocol,
+    /// Model id sent to the endpoint. Defaults per protocol.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Environment variable holding the API key. Defaults per protocol.
+    /// The key itself never goes in the config file.
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+}
+
+impl Endpoint {
+    pub fn model(&self) -> &str {
+        self.model.as_deref().unwrap_or(self.protocol.default_model())
+    }
+
+    pub fn key_env(&self) -> &str {
+        self.api_key_env.as_deref().unwrap_or(self.protocol.default_key_env())
+    }
+
+    /// The API key from the environment, if set.
+    pub fn api_key(&self) -> Option<String> {
+        std::env::var(self.key_env()).ok().filter(|k| !k.is_empty())
+    }
+}
+
+/// Where `thord` listens.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonConfig {
+    /// Loopback address for the HTTP API and web UI.
+    #[serde(default = "DaemonConfig::default_web")]
+    pub web: String,
+    /// Unix socket path. Defaults to `$XDG_RUNTIME_DIR/thord.sock`, else `/tmp/thord-$USER.sock`.
+    #[serde(default)]
+    pub socket: Option<String>,
+    /// Directory holding the built web UI (`web/dist`).
+    #[serde(default)]
+    pub web_root: Option<String>,
+}
+
+impl DaemonConfig {
+    fn default_web() -> String {
+        "127.0.0.1:7420".into()
+    }
+
+    pub fn socket_path(&self) -> std::path::PathBuf {
+        if let Some(s) = &self.socket {
+            return s.into();
+        }
+        if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+            return std::path::Path::new(&dir).join("thord.sock");
+        }
+        let user = std::env::var("USER").unwrap_or_else(|_| "thor".into());
+        std::env::temp_dir().join(format!("thord-{user}.sock"))
+    }
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self { web: Self::default_web(), socket: None, web_root: None }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -31,6 +109,8 @@ pub struct Config {
     pub default_endpoint: Option<String>,
     #[serde(rename = "endpoint", default)]
     pub endpoints: Vec<Endpoint>,
+    #[serde(default)]
+    pub daemon: DaemonConfig,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -98,6 +178,45 @@ impl Config {
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.endpoints.iter().map(|e| e.name.as_str())
     }
+
+    /// Paths searched for the operator config, in order: `$THOR_CONFIG`,
+    /// `/etc/thor/thord.toml`, `~/.config/thor/thord.toml`.
+    pub fn search_paths() -> Vec<std::path::PathBuf> {
+        let mut v = Vec::new();
+        if let Ok(p) = std::env::var("THOR_CONFIG") {
+            v.push(p.into());
+        }
+        v.push("/etc/thor/thord.toml".into());
+        if let Some(h) = crate::home_dir() {
+            v.push(h.join(".config/thor/thord.toml"));
+        }
+        v
+    }
+
+    /// Load from an explicit path, or the first search path that exists.
+    pub fn load(explicit: Option<&std::path::Path>) -> Result<(Self, std::path::PathBuf), LoadError> {
+        let path = match explicit {
+            Some(p) => p.to_path_buf(),
+            None => Self::search_paths()
+                .into_iter()
+                .find(|p| p.exists())
+                .ok_or(LoadError::NotFound(Self::search_paths()))?,
+        };
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| LoadError::Read { path: path.clone(), err: e.to_string() })?;
+        let cfg = Self::from_toml(&text).map_err(|e| LoadError::Invalid { path: path.clone(), err: e })?;
+        Ok((cfg, path))
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LoadError {
+    #[error("no config found; looked in {}", .0.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "))]
+    NotFound(Vec<std::path::PathBuf>),
+    #[error("{}: {err}", path.display())]
+    Read { path: std::path::PathBuf, err: String },
+    #[error("{}: {err}", path.display())]
+    Invalid { path: std::path::PathBuf, err: ConfigError },
 }
 
 #[cfg(test)]

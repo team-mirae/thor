@@ -8,6 +8,7 @@ pub mod permissions;
 pub mod provider;
 pub mod sandbox;
 pub mod selftest;
+pub mod setup;
 pub mod sse;
 pub mod term;
 pub mod tools;

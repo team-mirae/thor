@@ -83,11 +83,65 @@ pub fn request_url(ep: &Endpoint) -> String {
 }
 
 /// Add auth headers for the protocol.
-pub fn authorize(req: reqwest::RequestBuilder, protocol: Protocol, key: &str) -> reqwest::RequestBuilder {
-    match protocol {
-        Protocol::Anthropic => req.header("x-api-key", key).header("anthropic-version", "2023-06-01"),
-        Protocol::Openai => req.bearer_auth(key),
+pub fn authorize(req: reqwest::RequestBuilder, ep: &Endpoint, key: Option<&str>) -> reqwest::RequestBuilder {
+    let mut req = match ep.protocol {
+        Protocol::Anthropic => req.header("anthropic-version", "2023-06-01"),
+        Protocol::Openai => req,
+    };
+    if let Some(key) = key {
+        req = match ep.protocol {
+            Protocol::Anthropic => req.header("x-api-key", key),
+            Protocol::Openai => req.bearer_auth(key),
+        };
     }
+    for (k, v) in ep.resolved_headers() {
+        req = req.header(k, v);
+    }
+    req
+}
+
+/// The key for a call: required unless the endpoint says otherwise.
+pub fn call_key(ep: &Endpoint) -> Result<Option<String>, ProviderError> {
+    match ep.api_key() {
+        Some(k) => Ok(Some(k)),
+        None if !ep.key_required => Ok(None),
+        None => Err(ProviderError::NoKey { name: ep.name.clone(), env: ep.key_env().to_owned() }),
+    }
+}
+
+/// URL listing the endpoint's models.
+pub fn models_url(ep: &Endpoint) -> String {
+    let base = ep.base_url.trim_end_matches('/');
+    match ep.protocol {
+        Protocol::Anthropic => format!("{base}/v1/models?limit=1000"),
+        Protocol::Openai => format!("{base}/models"),
+    }
+}
+
+/// Model ids the endpoint offers (`GET /models`), in the order it lists them.
+pub async fn list_models(http: &reqwest::Client, ep: &Endpoint) -> Result<Vec<String>, ProviderError> {
+    let key = call_key(ep)?;
+    let url = models_url(ep);
+    let resp = authorize(http.get(&url), ep, key.as_deref())
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| ProviderError::Connect { url: url.clone(), err: e.to_string() })?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(ProviderError::Status { url, status: status.as_u16(), body: crate::truncate(&text, 2000) });
+    }
+    Ok(parse_models(&text))
+}
+
+/// `data[].id` from a models list (OpenAI and Anthropic share the shape).
+pub fn parse_models(text: &str) -> Vec<String> {
+    let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    v["data"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|m| m["id"].as_str().map(str::to_owned)).collect())
+        .unwrap_or_default()
 }
 
 const MAX_TOKENS: u32 = 16_000;
@@ -192,10 +246,10 @@ pub async fn stream_turn(
     tools: &[ToolSpec],
     mut on_text: impl FnMut(&str),
 ) -> Result<TurnOutput, ProviderError> {
-    let key = ep.api_key().ok_or_else(|| ProviderError::NoKey { name: ep.name.clone(), env: ep.key_env().to_owned() })?;
+    let key = call_key(ep)?;
     let url = request_url(ep);
     let body = request_body(ep, system, history, tools);
-    let resp = authorize(http.post(&url), ep.protocol, &key)
+    let resp = authorize(http.post(&url), ep, key.as_deref())
         .json(&body)
         .send()
         .await
@@ -399,8 +453,25 @@ impl OpenaiAcc {
 mod tests {
     use super::*;
 
+    #[test]
+    fn models_url_and_parse() {
+        assert_eq!(models_url(&ep(Protocol::Anthropic, "https://api.anthropic.com/")), "https://api.anthropic.com/v1/models?limit=1000");
+        assert_eq!(models_url(&ep(Protocol::Openai, "http://h/v1")), "http://h/v1/models");
+        assert_eq!(parse_models(r#"{"data":[{"id":"a"},{"id":"b"},{"x":1}]}"#), ["a", "b"]);
+        assert!(parse_models("nope").is_empty());
+    }
+
+    #[test]
+    fn keyless_endpoint_needs_no_key() {
+        let mut e = ep(Protocol::Openai, "http://h/v1");
+        e.api_key_env = Some("THOR_TEST_NO_SUCH_KEY".into());
+        assert!(call_key(&e).is_err());
+        e.key_required = false;
+        assert_eq!(call_key(&e).unwrap(), None);
+    }
+
     fn ep(protocol: Protocol, base: &str) -> Endpoint {
-        Endpoint { name: "x".into(), base_url: base.into(), protocol, model: None, api_key_env: None }
+        Endpoint::new("x", base, protocol)
     }
 
     #[test]

@@ -211,7 +211,7 @@ mod tests {
     use crate::config::Protocol;
 
     fn agent() -> Agent {
-        let ep = Endpoint { name: "x".into(), base_url: "http://127.0.0.1:9".into(), protocol: Protocol::Anthropic, model: None, api_key_env: Some("THOR_TEST_NO_SUCH_KEY".into()) };
+        let ep = Endpoint { api_key_env: Some("THOR_TEST_NO_SUCH_KEY".into()), ..Endpoint::new("x", "http://127.0.0.1:9", Protocol::Anthropic) };
         Agent::new(reqwest::Client::new(), ep, std::env::temp_dir(), Rules::new(permissions::default_rules(), None).unwrap())
     }
 

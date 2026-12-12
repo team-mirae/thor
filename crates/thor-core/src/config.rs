@@ -46,9 +46,52 @@ pub struct Endpoint {
     /// The key itself never goes in the config file.
     #[serde(default)]
     pub api_key_env: Option<String>,
+    /// Other models users may switch to with `/model`. `model` stays the default.
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// Extra HTTP headers sent on every call. `${VAR}` in a value is read
+    /// from the environment.
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// False for endpoints that take no key, such as a local Ollama.
+    #[serde(default = "yes")]
+    pub key_required: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Endpoint {
+    /// An endpoint with defaults for everything but its name, URL and protocol.
+    pub fn new(name: impl Into<String>, base_url: impl Into<String>, protocol: Protocol) -> Self {
+        Self {
+            name: name.into(),
+            base_url: base_url.into(),
+            protocol,
+            model: None,
+            api_key_env: None,
+            models: Vec::new(),
+            headers: Default::default(),
+            key_required: true,
+        }
+    }
+
+    /// The default model first, then the other listed models, without repeats.
+    pub fn model_choices(&self) -> Vec<String> {
+        let mut v = vec![self.model().to_owned()];
+        for m in &self.models {
+            if !v.contains(m) {
+                v.push(m.clone());
+            }
+        }
+        v
+    }
+
+    /// Header values with `${VAR}` expanded from the environment (unset is empty).
+    pub fn resolved_headers(&self) -> Vec<(String, String)> {
+        self.headers.iter().map(|(k, v)| (k.clone(), expand_env(v, |n| std::env::var(n).ok()))).collect()
+    }
     pub fn model(&self) -> &str {
         self.model.as_deref().unwrap_or(self.protocol.default_model())
     }
@@ -225,6 +268,27 @@ impl Config {
     }
 }
 
+/// Replace `${VAR}` with `get(VAR)`, or nothing when unset.
+pub fn expand_env(s: &str, get: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find("${") {
+        out.push_str(&rest[..i]);
+        match rest[i + 2..].find('}') {
+            Some(j) => {
+                out.push_str(&get(&rest[i + 2..i + 2 + j]).unwrap_or_default());
+                rest = &rest[i + 3 + j..];
+            }
+            None => {
+                out.push_str(&rest[i..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
     #[error("no config found; looked in {}", .0.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "))]
@@ -238,6 +302,26 @@ pub enum LoadError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expands_env_in_headers() {
+        let get = |n: &str| (n == "A").then(|| "1".to_owned());
+        assert_eq!(expand_env("x ${A} y ${B} z", get), "x 1 y  z");
+        assert_eq!(expand_env("plain", get), "plain");
+        assert_eq!(expand_env("bad ${A", get), "bad ${A");
+    }
+
+    #[test]
+    fn reads_models_headers_and_key_required() {
+        let c = Config::from_toml(
+            "[[endpoint]]\nname = \"o\"\nbase_url = \"http://127.0.0.1:11434/v1\"\nprotocol = \"openai\"\nmodel = \"a\"\nmodels = [\"b\", \"a\"]\nkey_required = false\nheaders = { X-Title = \"thor\" }\n",
+        )
+        .unwrap();
+        let ep = &c.endpoints[0];
+        assert_eq!(ep.model_choices(), ["a", "b"]);
+        assert!(!ep.key_required);
+        assert_eq!(ep.resolved_headers(), [("X-Title".to_owned(), "thor".to_owned())]);
+    }
 
     const SAMPLE: &str = r#"
 default_endpoint = "Provider"

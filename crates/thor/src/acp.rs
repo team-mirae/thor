@@ -743,11 +743,9 @@ mod tests {
             KEY.call_once(|| unsafe { std::env::set_var(KEY_ENV, "test-key") });
             let (base, _) = fake_openai().await;
             let ep = Endpoint {
-                name: "fake".into(),
-                base_url: base,
-                protocol: Protocol::Openai,
                 model: Some("fake-model".into()),
                 api_key_env: Some(KEY_ENV.into()),
+                ..Endpoint::new("fake", base, Protocol::Openai)
             };
             let rules = Rules::new(thor_core::permissions::default_rules(), None).unwrap();
             let (ours, theirs) = tokio::io::duplex(1 << 16);

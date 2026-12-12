@@ -41,10 +41,11 @@ pub async fn probe(http: &reqwest::Client, ep: &Endpoint) -> Probe {
         "max_tokens": 1,
         "messages": [{"role": "user", "content": "ping"}],
     });
-    let req = crate::provider::authorize(http.post(&url), ep.protocol, FAKE_KEY)
+    let req = crate::provider::authorize(http.post(&url), ep, Some(FAKE_KEY))
         .timeout(Duration::from_secs(10))
         .json(&body);
     let (status, detail) = match req.send().await {
+        Ok(r) if !ep.key_required => (Status::Ok, format!("{} (no key required, reachable)", r.status().as_u16())),
         Ok(r) => classify(r.status().as_u16()),
         Err(e) if e.is_timeout() => (Status::Error, "no answer within 10 s".into()),
         Err(e) => (Status::Error, format!("could not connect: {}", root_cause(&e))),
@@ -79,13 +80,7 @@ mod tests {
 
     #[tokio::test]
     async fn unreachable_is_error() {
-        let ep = Endpoint {
-            name: "dead".into(),
-            base_url: "http://127.0.0.1:9".into(),
-            protocol: crate::config::Protocol::Openai,
-            model: None,
-            api_key_env: None,
-        };
+        let ep = Endpoint::new("dead", "http://127.0.0.1:9", crate::config::Protocol::Openai);
         let p = probe(&reqwest::Client::new(), &ep).await;
         assert_eq!(p.status, Status::Error, "{p:?}");
     }

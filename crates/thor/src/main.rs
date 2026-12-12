@@ -6,6 +6,7 @@
 
 mod acp;
 mod auth_ui;
+mod setup_ui;
 mod store;
 
 use clap::{Parser, Subcommand};
@@ -43,8 +44,18 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// List the endpoints you can pick from.
-    Endpoints,
+    /// List the endpoints you can pick from, or add, remove and edit them.
+    Endpoints {
+        #[command(subcommand)]
+        action: Option<EpCmd>,
+    },
+    /// Add a provider step by step: Anthropic, OpenAI, OpenRouter, Ollama or a custom URL.
+    Setup,
+    /// List the models an endpoint offers.
+    Models {
+        /// Endpoint name. Defaults to the operator's default.
+        name: Option<String>,
+    },
     /// Probe each endpoint with a fake key; no model calls.
     SelfTest,
     /// List saved sessions.
@@ -60,6 +71,39 @@ enum Cmd {
         #[arg(long, short)]
         endpoint: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum EpCmd {
+    /// Add an endpoint without prompts (see `thor setup` for the guided way).
+    Add {
+        name: String,
+        /// Base URL, e.g. https://api.anthropic.com or http://127.0.0.1:11434/v1.
+        #[arg(long)]
+        url: String,
+        /// anthropic or openai.
+        #[arg(long, default_value = "openai")]
+        protocol: String,
+        #[arg(long)]
+        model: Option<String>,
+        /// Environment variable holding the key (defaults by protocol).
+        #[arg(long)]
+        key_env: Option<String>,
+        /// The endpoint needs no key (e.g. local Ollama).
+        #[arg(long)]
+        no_key: bool,
+        /// Also make it the default endpoint.
+        #[arg(long)]
+        default: bool,
+    },
+    /// Remove an endpoint.
+    Remove { name: String },
+    /// Make an endpoint the default.
+    Default { name: String },
+    /// Set the model an endpoint uses.
+    Model { name: String, model: String },
+    /// Set an extra HTTP header; `${VAR}` is read from the environment. An empty value removes it.
+    Header { name: String, header: String, value: String },
 }
 
 #[derive(Subcommand)]
@@ -86,10 +130,34 @@ async fn main() {
 }
 
 async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
-    let (cfg, cfg_path) = Config::load(args.config.as_deref())?;
+    // Commands that edit the config work before one exists.
+    match &args.cmd {
+        Some(Cmd::Setup) => return setup_cmd(&args, p).await,
+        Some(Cmd::Endpoints { action: Some(a) }) => return endpoint_cmd(&args, a, p),
+        _ => {}
+    }
+    let (mut cfg, cfg_path) = match Config::load(args.config.as_deref()) {
+        Ok(v) => v,
+        Err(thor_core::config::LoadError::NotFound(paths))
+            if args.config.is_none() && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() =>
+        {
+            eprintln!(
+                "{}",
+                p.dim(&format!("  no config found (looked in {}) · let's add a provider", paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")))
+            );
+            let path = setup_ui::target_path(None)?;
+            if setup_ui::wizard(p, None, &path).await?.is_none() {
+                return Ok(());
+            }
+            Config::load(Some(&path))?
+        }
+        Err(e) => return Err(e.into()),
+    };
     let _sandbox = thor_core::sandbox::init(thor_core::sandbox::Sandbox::from_config(&cfg.sandbox)?);
     match args.cmd {
-        Some(Cmd::Endpoints) => {
+        Some(Cmd::Setup) | Some(Cmd::Endpoints { action: Some(_) }) => unreachable!(),
+        Some(Cmd::Models { name }) => return setup_ui::print_models(p, cfg.pick(name.as_deref())?).await,
+        Some(Cmd::Endpoints { action: None }) => {
             print_endpoints(&cfg, &cfg_path, Painter::detect(false));
             return Ok(());
         }
@@ -137,7 +205,7 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
 
     header(p, &agent, &id);
     let mut host = Cli::new(p, interactive);
-    if interactive && agent.endpoint.api_key().is_none() {
+    if interactive && agent.endpoint.key_required && agent.endpoint.api_key().is_none() {
         eprintln!("{}", p.dim(&format!("  no API key for {} · /auth to set one", agent.endpoint.name)));
     }
 
@@ -153,12 +221,32 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
             },
         };
         if let Some(cmd) = text.trim().strip_prefix('/') {
+            if cmd.trim() == "setup" {
+                if !host.can_take_over() {
+                    eprintln!("{}", p.dim("  /setup needs a terminal; use `thor setup`"));
+                } else {
+                    match setup_ui::wizard(p, Some(&cfg), &cfg_path).await.and_then(|added| {
+                        Ok((added, Config::load(Some(&cfg_path))?.0))
+                    }) {
+                        Ok((Some(name), fresh)) => {
+                            cfg = fresh;
+                            if let Ok(ep) = cfg.pick(Some(&name)) {
+                                agent.endpoint = ep.clone();
+                                eprintln!("{}", p.dim(&format!("  endpoint {} · {}", ep.name, ep.base_url)));
+                            }
+                        }
+                        Ok((None, _)) => {}
+                        Err(e) => eprintln!("{} {e:#}", p.red("error:")),
+                    }
+                }
+                continue;
+            }
             if slash(cmd, &mut agent, &cfg, p, &host) {
                 break;
             }
             continue;
         }
-        if interactive && agent.endpoint.api_key().is_none() {
+        if interactive && agent.endpoint.key_required && agent.endpoint.api_key().is_none() {
             // Ask now rather than failing the turn; the prompt runs once a key is saved.
             if !host.can_take_over() || !tokio::task::block_in_place(|| auth_ui::set_key(p, &agent.endpoint))? {
                 eprintln!("{}", p.dim("  not sent: no API key · /auth to set one"));
@@ -248,9 +336,72 @@ fn slash(cmd: &str, agent: &mut Agent, cfg: &Config, p: Painter, host: &Cli) -> 
             agent.history.clear();
             eprintln!("{}", p.dim("  history cleared"));
         }
-        _ => eprintln!("{}", p.dim("  /endpoint [NAME] · /auth · /clear · /quit")),
+        _ => eprintln!("{}", p.dim("  /endpoint [NAME] · /auth · /setup · /clear · /quit")),
     }
     false
+}
+
+/// `thor setup`: the guided way to add a provider.
+async fn setup_cmd(args: &Args, p: Painter) -> anyhow::Result<()> {
+    if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+        anyhow::bail!("thor setup needs a terminal; use `thor endpoints add NAME --url URL` instead");
+    }
+    let loaded = Config::load(args.config.as_deref()).ok();
+    let path = match (&args.config, &loaded) {
+        (Some(c), _) => c.clone(),
+        (None, at) => setup_ui::target_path(at.as_ref().map(|(_, at)| at.as_path()))?,
+    };
+    let existing = loaded.as_ref().filter(|(_, at)| *at == path).map(|(c, _)| c);
+    if let Some(name) = setup_ui::wizard(p, existing, &path).await? {
+        eprintln!("{}", p.dim(&format!("  try it: thor -e {name} \"hello\"")));
+    }
+    Ok(())
+}
+
+/// `thor endpoints add|remove|default|model|header`.
+fn endpoint_cmd(args: &Args, action: &EpCmd, p: Painter) -> anyhow::Result<()> {
+    use thor_core::setup;
+    let path = match &args.config {
+        Some(c) => c.clone(),
+        None => setup_ui::target_path(Config::load(None).ok().map(|(_, at)| at).as_deref())?,
+    };
+    let done = match action {
+        EpCmd::Add { name, url, protocol, model, key_env, no_key, default } => {
+            let protocol = setup_ui::parse_protocol(protocol)?;
+            let ep = setup::NewEndpoint {
+                name: name.clone(),
+                base_url: url.trim_end_matches('/').to_owned(),
+                protocol,
+                model: model.clone(),
+                models: vec![],
+                api_key_env: key_env.clone(),
+                key_required: !no_key,
+            };
+            // The first endpoint becomes the default either way.
+            let first = Config::load(Some(&path)).map(|(c, _)| c.endpoints.is_empty()).unwrap_or(true);
+            setup::add_endpoint(&path, &ep, *default || first)?;
+            format!("added {name}")
+        }
+        EpCmd::Remove { name } => {
+            setup::remove_endpoint(&path, name)?;
+            let _ = thor_core::auth::remove(name);
+            format!("removed {name} and its saved key")
+        }
+        EpCmd::Default { name } => {
+            setup::set_default(&path, name)?;
+            format!("{name} is the default")
+        }
+        EpCmd::Model { name, model } => {
+            setup::set_model(&path, name, model)?;
+            format!("{name} uses {model}")
+        }
+        EpCmd::Header { name, header, value } => {
+            setup::set_header(&path, name, header, value)?;
+            if value.is_empty() { format!("removed {header} from {name}") } else { format!("{name} sends {header}") }
+        }
+    };
+    eprintln!("{}", p.dim(&format!("  {done} · {}", path.display())));
+    Ok(())
 }
 
 fn header(p: Painter, agent: &Agent, id: &str) {
@@ -564,6 +715,13 @@ mod tests {
         let a = Args::try_parse_from(["thor", "-e", "pxpipe", "fix", "the", "bug"]).unwrap();
         assert_eq!(a.prompt.join(" "), "fix the bug");
         assert_eq!(a.endpoint.as_deref(), Some("pxpipe"));
-        assert!(matches!(Args::try_parse_from(["thor", "endpoints"]).unwrap().cmd, Some(Cmd::Endpoints)));
+        assert!(matches!(Args::try_parse_from(["thor", "endpoints"]).unwrap().cmd, Some(Cmd::Endpoints { action: None })));
+        assert!(matches!(
+            Args::try_parse_from(["thor", "endpoints", "add", "x", "--url", "https://x", "--no-key"]).unwrap().cmd,
+            Some(Cmd::Endpoints { action: Some(EpCmd::Add { no_key: true, .. }) })
+        ));
+        assert!(matches!(Args::try_parse_from(["thor", "setup"]).unwrap().cmd, Some(Cmd::Setup)));
+        // A prompt word that isn't a subcommand still reads as a prompt.
+        assert!(Args::try_parse_from(["thor", "set", "up", "ci"]).unwrap().cmd.is_none());
     }
 }

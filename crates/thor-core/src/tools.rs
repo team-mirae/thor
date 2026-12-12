@@ -320,8 +320,10 @@ mod tests {
         d
     }
 
-    fn rand_suffix() -> u128 {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    /// Unique per call: tests run in parallel and clock nanos can collide on macOS.
+    fn rand_suffix() -> usize {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     #[tokio::test]

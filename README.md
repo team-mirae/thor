@@ -30,6 +30,42 @@ thor runs an agent against any model provider you configure. It has two entry po
 - **Startup self-test.** When thord starts, it probes itself without valid credentials and warns if anything looks off, such as an unauthenticated request getting through. The checks are fixed rules in code. No model decides.
 - **Terminal colour.** The CLI uses the widest colour depth the terminal supports, and approximates the brand colours to the nearest available colour below that.
 
+## Setting up a provider
+
+Run `thor setup` (or `/setup` in a session). Pick a provider, confirm the URL, paste the key, and pick a model from the list the endpoint returns. It writes the endpoint into your config file, `$THOR_CONFIG` or else `~/.config/thor/thord.toml`, and keeps any comments already in it.
+
+Presets: Anthropic, OpenAI, OpenRouter, Google Gemini, Groq, Mistral, xAI, DeepSeek, Ollama, and custom OpenAI- or Anthropic-compatible endpoints.
+
+Without prompts:
+
+```sh
+thor endpoints add anthropic --url https://api.anthropic.com --protocol anthropic --model claude-sonnet-5-5 --default
+thor auth set anthropic < keyfile        # or export ANTHROPIC_API_KEY
+thor endpoints add ollama --url http://127.0.0.1:11434/v1 --no-key
+thor endpoints header ollama X-Title thor   # values may use ${VAR}
+thor endpoints default anthropic
+thor endpoints model anthropic claude-opus-5-5
+thor endpoints remove ollama
+thor models anthropic                   # list the endpoint's models
+```
+
+An endpoint looks like this in `thord.toml`:
+
+```toml
+default_endpoint = "anthropic"
+
+[[endpoint]]
+name = "anthropic"
+base_url = "https://api.anthropic.com"
+protocol = "anthropic"          # or "openai"
+model = "claude-sonnet-5-5"
+api_key_env = "ANTHROPIC_API_KEY"
+# key_required = false          # for local servers
+# models = ["claude-opus-5-5"]  # offered in pickers
+# [endpoint.headers]
+# X-Title = "thor"
+```
+
 ## Brand
 
 Logo files are in [`assets/`](assets/): horizontal and stacked lockups for light and dark grounds, the mark, app icons and favicons. The images above follow your GitHub theme. Use the files as supplied.

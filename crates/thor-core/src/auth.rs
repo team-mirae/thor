@@ -142,7 +142,10 @@ mod tests {
         let d = std::env::temp_dir().join(format!(
             "thor-auth-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            {
+                static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            }
         ));
         d.join("thor/auth.json")
     }

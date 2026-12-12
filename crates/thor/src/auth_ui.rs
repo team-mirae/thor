@@ -173,7 +173,7 @@ fn next_key() -> std::io::Result<Option<Event>> {
 }
 
 /// Arrow-key menu. Returns the chosen index, or None if cancelled.
-fn pick(p: Painter, title: &str, rows: &[String], start: usize) -> std::io::Result<Option<usize>> {
+pub fn pick(p: Painter, title: &str, rows: &[String], start: usize) -> std::io::Result<Option<usize>> {
     let _raw = Raw::on()?;
     let mut st = ListState::new(rows.len(), start);
     let mut frame = Frame { drawn: 0 };
@@ -204,15 +204,25 @@ fn pick(p: Painter, title: &str, rows: &[String], start: usize) -> std::io::Resu
 }
 
 /// Masked key entry. Returns the key, or None if cancelled.
-fn read_secret(p: Painter, title: &str, hint: &str) -> std::io::Result<Option<String>> {
+pub fn read_secret(p: Painter, title: &str, hint: &str) -> std::io::Result<Option<String>> {
+    read_field(p, title, hint, "", true)
+}
+
+/// Plain one-line text entry, pre-filled with `initial`. Returns None if cancelled.
+pub fn read_text(p: Painter, title: &str, hint: &str, initial: &str) -> std::io::Result<Option<String>> {
+    read_field(p, title, hint, initial, false)
+}
+
+fn read_field(p: Painter, title: &str, hint: &str, initial: &str, masked: bool) -> std::io::Result<Option<String>> {
     let _raw = Raw::on()?;
-    let mut input = SecretInput::default();
+    let mut input = SecretInput { value: initial.to_owned() };
     let mut frame = Frame { drawn: 0 };
     let render = |input: &SecretInput| {
+        let shown = if masked { input.masked() } else { input.value.clone() };
         vec![
             format!("  {}", p.bold(title)),
-            format!("{} {}", p.red("›"), input.masked()),
-            p.dim(&format!("  {hint} · enter save · esc cancel")),
+            format!("{} {}", p.red("›"), shown),
+            p.dim(&format!("  {hint} · enter ok · esc cancel")),
         ]
     };
     frame.draw(&render(&input));

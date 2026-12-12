@@ -62,8 +62,10 @@ export function Feed(props: {
   openRequestId: string | undefined;
   onDecide: (requestId: string, d: Decision) => Promise<void>;
   empty: string;
+  /** Another client holds the session: permission buttons are disabled. */
+  readOnly?: boolean;
 }) {
-  const { items, openRequestId, onDecide, empty } = props;
+  const { items, openRequestId, onDecide, empty, readOnly } = props;
   const t = useT();
   const ref = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -115,7 +117,8 @@ export function Feed(props: {
                 alwaysPattern={it.alwaysPattern}
                 decision={it.decision}
                 expired={it.expired}
-                keysActive={it.requestId === openRequestId}
+                keysActive={!readOnly && it.requestId === openRequestId}
+                readOnly={readOnly}
                 onDecide={(d) => onDecide(it.requestId, d)}
               />
             );

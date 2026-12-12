@@ -60,6 +60,77 @@ export interface Session {
   updated_at: string;
   usage: Usage;
   interface?: SessionInterface;
+  /** Who holds the session now; null when it is free. */
+  holder?: HolderView | null;
+}
+
+/**
+ * The client holding a session: one holder per session; a claim cuts the old one off.
+ * Sent by thord on session objects, GET /api/sessions/:id, claim and 409 bodies,
+ * and `holder_changed` stream messages.
+ */
+export interface HolderView {
+  client: string;
+  interface: SessionInterface;
+  pid?: number | null;
+  host?: string | null;
+  label?: string | null;
+  since: string;
+  heartbeat?: string | null;
+  /** True when the holder is this tab. */
+  you: boolean;
+  /** Ready human description (English, server-built), e.g. "thor in ~/x (terminal, pid 1234)". */
+  description: string;
+}
+
+export type Holder = HolderView | null;
+
+/** POST /api/sessions/:id/claim. */
+export interface ClaimResult {
+  holder: HolderView;
+}
+
+/** A stream message that is not a sequenced event: the session's holder changed. */
+export interface HolderChanged {
+  type: "holder_changed";
+  holder: Holder;
+}
+
+/** One endpoint's defaults in GET/PUT /api/settings and PUT /api/endpoints/:name. */
+export interface EndpointDefaults {
+  name: string;
+  protocol: string;
+  base_url: string;
+  /** The effective default model id. */
+  model: string;
+  effort: string | null;
+  fast: boolean;
+  /** Empty: the endpoint has no effort setting. */
+  effort_levels: string[];
+  fast_supported: boolean;
+}
+
+/** GET /api/settings: defaults saved in thor.toml. */
+export interface SettingsView {
+  config_path: string;
+  default_endpoint: string | null;
+  endpoints: EndpointDefaults[];
+}
+
+/** PUT /api/settings and PUT /api/endpoints/:name. */
+export interface SettingsSaved extends SettingsView {
+  saved_at: string;
+}
+
+export interface EndpointPatch {
+  model?: string;
+  effort?: string | null;
+  fast?: boolean;
+}
+
+/** GET /api/endpoints/:name/models. */
+export interface EndpointModels {
+  models: string[];
 }
 
 export type Decision = "allow_once" | "allow_always" | "deny";
@@ -118,4 +189,5 @@ export type EventOf<T extends SessionEvent["type"]> = Extract<SessionEvent, { ty
 export interface SessionDetail {
   session: Session;
   events: SessionEvent[];
+  holder?: Holder;
 }

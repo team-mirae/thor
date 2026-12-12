@@ -160,6 +160,35 @@ pub fn set_model(path: &Path, name: &str, model: &str) -> Result<(), EditError> 
     write_doc(path, &doc)
 }
 
+/// Set an endpoint's default reasoning effort; None removes it (the model decides).
+pub fn set_effort(path: &Path, name: &str, effort: Option<&str>) -> Result<(), EditError> {
+    let mut doc = read_doc(path)?;
+    let arr = endpoints(&mut doc, path)?;
+    let i = find(arr, name).ok_or_else(|| EditError::Missing(name.into()))?;
+    let t = arr.get_mut(i).expect("found above");
+    match effort {
+        Some(e) => t["effort"] = value(e),
+        None => {
+            t.remove("effort");
+        }
+    }
+    write_doc(path, &doc)
+}
+
+/// Turn an endpoint's default fast mode on or off (off removes the key).
+pub fn set_fast(path: &Path, name: &str, fast: bool) -> Result<(), EditError> {
+    let mut doc = read_doc(path)?;
+    let arr = endpoints(&mut doc, path)?;
+    let i = find(arr, name).ok_or_else(|| EditError::Missing(name.into()))?;
+    let t = arr.get_mut(i).expect("found above");
+    if fast {
+        t["fast"] = value(true);
+    } else {
+        t.remove("fast");
+    }
+    write_doc(path, &doc)
+}
+
 /// Set `default_endpoint`.
 pub fn set_default(path: &Path, name: &str) -> Result<(), EditError> {
     let mut doc = read_doc(path)?;
@@ -255,6 +284,28 @@ mod tests {
 
         set_model(&p, "ollama", "qwen").unwrap();
         set_header(&p, "ollama", "X-Title", "thor").unwrap();
+        // A comment of the user's survives the edits below.
+        let commented = std::fs::read_to_string(&p).unwrap().replace(
+            "name = \"anthropic\"",
+            "# my main one\nname = \"anthropic\"",
+        );
+        std::fs::write(&p, commented).unwrap();
+        set_effort(&p, "anthropic", Some("high")).unwrap();
+        set_fast(&p, "anthropic", true).unwrap();
+        let (cfg, _) = Config::load(Some(&p)).unwrap();
+        assert_eq!(cfg.endpoints[0].effort.as_deref(), Some("high"));
+        assert!(cfg.endpoints[0].fast);
+        set_effort(&p, "anthropic", None).unwrap();
+        set_fast(&p, "anthropic", false).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(
+            text.contains("# my main one") && !text.contains("effort") && !text.contains("fast"),
+            "{text}"
+        );
+        assert!(matches!(
+            set_effort(&p, "nope", None),
+            Err(EditError::Missing(_))
+        ));
         set_default(&p, "ollama").unwrap();
         let (cfg, _) = Config::load(Some(&p)).unwrap();
         assert_eq!(cfg.endpoints[1].model(), "qwen");

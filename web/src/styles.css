@@ -273,6 +273,31 @@ tbody tr:last-child td, tbody tr:last-child th { border-bottom: 0; }
 }
 .rule:last-child { border-bottom: 0; }
 
+.card h2 { font-size: 16px; line-height: 24px; margin: 0 0 8px; font-weight: 700; }
+.def-ep { border-top: 1px solid var(--line); padding-top: 16px; margin-top: 8px; }
+.def-ep h3 { font-size: 14px; line-height: 20px; margin: 0; font-weight: 700; overflow-wrap: anywhere; }
+.def-ep h3 .k { font-weight: 400; }
+.def-ctl { display: flex; flex-direction: column; gap: 8px; min-width: 0; align-items: flex-start; }
+.def-result { display: flex; flex-direction: column; gap: 6px; }
+.def-models { max-width: 100%; }
+.def-models.scroll { max-height: 220px; overflow-y: auto; border: 1px solid var(--line); }
+.def-models.scroll .seg { border: 0; }
+.inp {
+  background: var(--field); border: 1px solid var(--line); padding: 6px 10px; color: var(--text);
+  font-size: 13px; min-width: 0; width: 260px; max-width: 100%;
+}
+.inp::placeholder { color: var(--muted); }
+
+/* ---------- session holder ---------- */
+
+.holder {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 28px;
+  border-bottom: 1px solid var(--line); border-left: 3px solid var(--muted); background: var(--raised); font-size: 14px;
+}
+.holder.cut { border-left-color: var(--mirae-red); }
+.holder p { margin: 0; flex: 1 1 320px; overflow-wrap: anywhere; }
+.comp-field .ta:disabled { cursor: not-allowed; opacity: .7; }
+
 /* ---------- responsive ---------- */
 
 @media (max-width: 1199px) {
@@ -297,6 +322,7 @@ tbody tr:last-child td, tbody tr:last-child th { border-bottom: 0; }
   .head-ep { margin-left: 0; }
   .feed { padding: 16px; }
   .comp { padding: 12px 16px; }
+  .holder { padding: 10px 16px; }
   .row { grid-template-columns: 1fr; gap: 8px; }
   .sess-list .h6 { padding-left: 0; }
   .sess-list .sess a { padding-left: 0; padding-right: 0; }

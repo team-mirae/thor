@@ -30,10 +30,27 @@ writes the same events, so a session run in the terminal shows its full feed
 here. Sessions saved by older `thor` versions in `~/.local/share/thor/cli/` are
 imported on first use and the old directory is renamed `cli.migrated`.
 
-While an interface runs a turn it holds `<id>.lock` (its pid and interface).
-A lock whose process has died is stale and is taken over. thord re-scans the
-store on every session request and tails the event log of a session another
-interface is running, so SSE clients see that turn live.
+A session is **held** by one client at a time for as long as that client has
+it open (a `thor` run, a browser tab through thord, an editor session over
+`thor acp`), not just during a turn. The holder is recorded in `<id>.lock`:
+
+```json
+{ "client": "6f1c0a2e-…", "interface": "cli", "pid": 4312, "host": "mbp",
+  "label": "thor in ~/Projects/atlas", "since": "2026-12-12T05:04:00Z", "heartbeat": "2026-12-12T05:12:31Z" }
+```
+
+Holders refresh `heartbeat` every 5 s. A lease is free when the file is
+missing, its process is gone (same host) or its heartbeat is older than 20 s.
+Opening a free session takes it; a held one is taken only by an explicit
+**claim**, which overwrites the record even if the old holder is alive. The old
+holder notices within a second, aborts its running turn, writes nothing more to
+the session and says who claimed it. The claimer records the aborted turn as
+`turn_done` / `stopped`. Anyone may view a session held elsewhere; only the
+holder sends messages, answers permission requests, stops, compacts or
+switches the endpoint.
+
+thord re-scans the store on every session request and tails the event log of a
+session another interface is running, so SSE clients see that turn live.
 
 ## Health
 
@@ -77,6 +94,15 @@ allow_write = ["~/.cargo"]
 `auto` uses the native backend if installed, else `none`. Naming a backend that
 is not installed stops `thord` from starting.
 
+## Clients
+
+Every request should carry `X-Thor-Client: <id>`, a random id per browser tab
+(the web UI keeps it in `sessionStorage`). Holders are compared by this id.
+Requests without it (e.g. `curl`) all share the id `http`. The event stream
+takes it as `?client=<id>`, since `EventSource` cannot send headers. thord
+holds a session for a tab while the tab is around (a request, or an open event
+stream for that session, in the last 20 s) and gives it up after that.
+
 ## Endpoints
 
 `GET /api/endpoints` returns the configured endpoints in config order. Clients
@@ -86,6 +112,36 @@ pick one by `name`; they never send a URL.
 [
   { "name": "Provider", "protocol": "anthropic", "base_url": "https://api.anthropic.com", "model": "claude-sonnet-5-5", "default": true }
 ]
+```
+
+## Settings
+
+Defaults saved in `thor.toml` (the file thord read; comments and layout are
+kept). Sessions created afterwards use them, in thord at once and in `thor` /
+`thor acp` on their next start; running sessions keep theirs.
+
+| Method | Path | Body | Response |
+| --- | --- | --- | --- |
+| GET | `/api/settings` | | `Settings` |
+| PUT | `/api/settings` | `{ "default_endpoint": string }` | `200 Settings` with `saved_at`, `400` unknown endpoint |
+| PUT | `/api/endpoints/:name` | `{ "model"?: string, "effort"?: string \| null, "fast"?: bool }` | `200 Settings` with `saved_at`, `400` if the endpoint does not offer it, `404` unknown endpoint |
+| GET | `/api/endpoints/:name/models` | | `{ "models": [string] }`, `502` if the endpoint cannot be reached |
+
+In `PUT /api/endpoints/:name` only the fields sent change; `"effort": null`
+removes the effort (the model decides). Effort must be one of the endpoint's
+`effort_levels`, and `fast: true` needs `fast_supported`.
+
+```json
+{
+  "config_path": "/Users/me/.config/thor/thor.toml",
+  "default_endpoint": "Provider",
+  "endpoints": [
+    { "name": "Provider", "protocol": "anthropic", "base_url": "https://api.anthropic.com",
+      "model": "claude-opus-5-5", "effort": "high", "fast": false,
+      "effort_levels": ["low", "medium", "high", "xhigh", "max"], "fast_supported": true }
+  ],
+  "saved_at": "2026-12-12T05:04:00Z"
+}
 ```
 
 ## Permissions
@@ -163,9 +219,17 @@ Session object:
   "created_at": "2026-12-12T05:04:00Z",
   "updated_at": "2026-12-12T05:04:19Z",
   "usage": { "input_tokens": 12431, "output_tokens": 1208 },
-  "interface": "web"
+  "interface": "web",
+  "holder": {
+    "client": "6f1c0a2e-…", "interface": "cli", "pid": 4312, "host": "mbp",
+    "label": "thor in ~/Projects/atlas", "since": "2026-12-12T05:04:00Z", "heartbeat": "2026-12-12T05:12:31Z",
+    "you": false, "description": "thor in ~/Projects/atlas (terminal, pid 4312)"
+  }
 }
 ```
+
+`holder` is null when the session is free. `you` is true when the holder is the
+client making the request; `description` is ready to show.
 
 `interface` is the interface that last ran a turn on the session: `cli` (thor
 in a terminal), `web` (this API) or `acp` (an editor). `model` is the model it
@@ -175,22 +239,24 @@ last used, empty if unknown.
 request is open), `stopped` or `error`. A session another interface is running
 shows `running` here too.
 
-`409` means the session is busy. If another interface holds its turn lock the
-body names it, e.g. `{ "error": "session a3f9c2 is running in thor (pid 4312)" }`;
-messages, `stop`, `endpoint` and `compact` all return it until that turn ends.
-thord cannot stop a turn running in another process.
+Messages, permission answers, `stop`, `endpoint` and `compact` need the
+caller to hold the session: a free session is taken for the caller, and one
+held by another client is refused with `409 { "error": ..., "holder": Holder }`.
+`POST /api/sessions/:id/claim` takes it from whoever holds it; the old holder
+is cut off (above). A `409` without `holder` means a turn is already running.
 
 | Method | Path | Body | Response |
 | --- | --- | --- | --- |
 | GET | `/api/sessions` | | `[Session]`, newest first |
-| POST | `/api/sessions` | `{ "endpoint"?: string, "cwd"?: string }` | `201 Session` |
-| GET | `/api/sessions/:id` | | `{ "session": Session, "events": [Event] }` |
-| POST | `/api/sessions/:id/messages` | `{ "text": string }` | `202`, `409` if running |
-| POST | `/api/sessions/:id/endpoint` | `{ "endpoint": string }` | `200 Session`, `400` unknown name, `409` if running |
-| POST | `/api/sessions/:id/permissions/:request_id` | `{ "decision": "allow_once" \| "allow_always" \| "deny" }` | `204` |
-| POST | `/api/sessions/:id/stop` | | `204`, `409` if running in another interface |
-| POST | `/api/sessions/:id/compact` | | `202`, `409` if running, `400` if too short to compact |
-| GET | `/api/sessions/:id/events?after=N` | | SSE stream |
+| POST | `/api/sessions` | `{ "endpoint"?: string, "cwd"?: string }` | `201 Session`, held by the caller |
+| GET | `/api/sessions/:id` | | `{ "session": Session, "events": [Event], "holder": Holder \| null }` (viewing does not take it) |
+| POST | `/api/sessions/:id/claim` | | `200 { "holder": Holder, "before": Holder \| null }` |
+| POST | `/api/sessions/:id/messages` | `{ "text": string }` | `202`, `409` if held elsewhere or running |
+| POST | `/api/sessions/:id/endpoint` | `{ "endpoint": string }` | `200 Session`, `400` unknown name, `409` if held elsewhere or running |
+| POST | `/api/sessions/:id/permissions/:request_id` | `{ "decision": "allow_once" \| "allow_always" \| "deny" }` | `204`, `409` if held elsewhere |
+| POST | `/api/sessions/:id/stop` | | `204`, `409` if held elsewhere |
+| POST | `/api/sessions/:id/compact` | | `202`, `409` if held elsewhere or running, `400` if too short to compact |
+| GET | `/api/sessions/:id/events?after=N&client=ID` | | SSE stream |
 
 Errors are `{ "error": "message" }` with a 4xx/5xx status.
 
@@ -240,6 +306,12 @@ at a time; "always allow" applies to the parent session too.
 The SSE stream sends one event per `data:` line, as JSON. `seq` increases by
 one per session; reconnect with `?after=<last seq>` to resume without gaps.
 The stream replays stored events after `after`, then stays open.
+
+Besides events, the stream sends `{ "type": "holder_changed", "holder": Holder | null }`
+(no `seq`, no SSE id): first when it opens, then whenever another client takes
+the session (a claim from a tab, a terminal or an editor). `holder.you` is
+relative to the stream's `client`; a client that held the session and sees
+someone else in `holder_changed` has been cut off.
 
 Every event has `seq`, `at` and `type`. Types:
 

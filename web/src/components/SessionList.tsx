@@ -2,6 +2,7 @@ import { Link, useParams } from "react-router-dom";
 import type { Session } from "../api/types";
 import { useAppData } from "../lib/data";
 import { formatDate, formatTime, groupByLocalDate } from "../lib/format";
+import { holderListKey } from "../lib/holder";
 import { useT } from "../lib/settings";
 import { InlineError, Placeholder } from "./Status";
 import type { MessageKey } from "../i18n";
@@ -50,6 +51,7 @@ export function SessionList() {
                   <span className="sess-title">{s.title || t("sessions.untitled")}</span>
                   <span className="k">
                     {formatTime(s.created_at)} · {s.endpoint} · {t(stateKey(s.state))}
+                    {s.holder !== undefined && <> · {t(holderListKey(s.holder))}</>}
                   </span>
                 </Link>
               </li>

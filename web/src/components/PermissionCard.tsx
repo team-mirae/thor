@@ -15,17 +15,19 @@ export interface PermissionCardProps {
   expired?: boolean;
   /** Only the newest open request listens for A / D. */
   keysActive: boolean;
+  /** Another client holds the session: the buttons are disabled. */
+  readOnly?: boolean;
   onDecide: (d: Decision) => Promise<void>;
 }
 
 export function PermissionCard(props: PermissionCardProps) {
-  const { tool, summary, rule, alwaysPattern, decision, expired, keysActive, onDecide } = props;
+  const { tool, summary, rule, alwaysPattern, decision, expired, keysActive, readOnly, onDecide } = props;
   const t = useT();
   const [sending, setSending] = useState<Decision | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const decide = async (d: Decision) => {
-    if (sending || decision || expired) return;
+    if (sending || decision || expired || readOnly) return;
     setSending(d);
     setError(null);
     try {
@@ -37,7 +39,7 @@ export function PermissionCard(props: PermissionCardProps) {
   };
 
   useEffect(() => {
-    if (!keysActive || decision || expired) return;
+    if (!keysActive || readOnly || decision || expired) return;
     const onKey = (e: KeyboardEvent) => {
       const d = decisionForKey(e);
       if (!d) return;
@@ -76,7 +78,7 @@ export function PermissionCard(props: PermissionCardProps) {
             type="button"
             className="btn p"
             onClick={() => decide("allow_once")}
-            disabled={!!sending}
+            disabled={!!sending || readOnly}
             aria-keyshortcuts="A"
           >
             {t("perm.allowOnce")} <span className="k on-red">A</span>
@@ -85,7 +87,7 @@ export function PermissionCard(props: PermissionCardProps) {
             type="button"
             className="btn"
             onClick={() => decide("allow_always")}
-            disabled={!!sending}
+            disabled={!!sending || readOnly}
           >
             {t("perm.alwaysAllow")} <code>{alwaysPattern}</code>
           </button>
@@ -93,7 +95,7 @@ export function PermissionCard(props: PermissionCardProps) {
             type="button"
             className="btn"
             onClick={() => decide("deny")}
-            disabled={!!sending}
+            disabled={!!sending || readOnly}
             aria-keyshortcuts="D"
           >
             {t("perm.deny")} <span className="k">D</span>

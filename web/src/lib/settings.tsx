@@ -1,4 +1,5 @@
-// Per-user preferences, stored in localStorage under "thor.settings".
+// Per-browser preferences, stored in localStorage under "thor.settings".
+// Defaults for new sessions live in thor.toml instead (Settings → Defaults).
 // index.html reads theme and lang from the same key before first paint.
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
@@ -11,13 +12,11 @@ export interface Settings {
   theme: Theme;
   lang: Lang;
   sendWith: SendWith;
-  /** Endpoint name chosen with "Use as default"; null means the operator's default. */
-  defaultEndpoint: string | null;
   /** When each setting was last saved (ISO strings). */
   savedAt: Partial<Record<SettingKey, string>>;
 }
 
-export type SettingKey = "theme" | "lang" | "sendWith" | "defaultEndpoint";
+export type SettingKey = "theme" | "lang" | "sendWith";
 
 export const STORAGE_KEY = "thor.settings";
 
@@ -25,9 +24,21 @@ export const defaultSettings: Settings = {
   theme: "dark",
   lang: "en",
   sendWith: "mod-enter",
-  defaultEndpoint: null,
   savedAt: {},
 };
+
+const SETTING_KEYS: SettingKey[] = ["theme", "lang", "sendWith"];
+
+/** Keeps only known keys, so values from older versions (e.g. defaultEndpoint) are ignored. */
+function pickSavedAt(v: unknown): Settings["savedAt"] {
+  if (!v || typeof v !== "object") return {};
+  const out: Settings["savedAt"] = {};
+  for (const k of SETTING_KEYS) {
+    const at = (v as Record<string, unknown>)[k];
+    if (typeof at === "string") out[k] = at;
+  }
+  return out;
+}
 
 export function parseSettings(raw: string | null): Settings {
   if (!raw) return defaultSettings;
@@ -37,8 +48,7 @@ export function parseSettings(raw: string | null): Settings {
       theme: v.theme === "light" || v.theme === "system" ? v.theme : "dark",
       lang: isLang(v.lang) ? v.lang : "en",
       sendWith: v.sendWith === "enter" ? "enter" : "mod-enter",
-      defaultEndpoint: typeof v.defaultEndpoint === "string" ? v.defaultEndpoint : null,
-      savedAt: v.savedAt && typeof v.savedAt === "object" ? v.savedAt : {},
+      savedAt: pickSavedAt(v.savedAt),
     };
   } catch {
     return defaultSettings;

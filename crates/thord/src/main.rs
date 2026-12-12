@@ -34,6 +34,24 @@ struct Args {
     /// Run the endpoint self-test, print the results and exit.
     #[arg(long)]
     selftest: bool,
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(clap::Subcommand)]
+enum Cmd {
+    /// Serve sessions (the default when no command is given).
+    Serve,
+    /// Download a release of thor and thord from github.com/team-mirae/thor and
+    /// install it over these binaries. A running thord keeps the old version
+    /// until it is restarted.
+    Update {
+        /// A release tag (v0.2.0) or a commit sha a release was built from. Default: the latest release.
+        version: Option<String>,
+        /// Only say which release that is; install nothing.
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 struct App {
@@ -93,6 +111,9 @@ fn print_mcp(clients: &McpClients) {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    if let Some(Cmd::Update { version, check }) = &args.cmd {
+        return update(version.as_deref(), *check).await;
+    }
     let (cfg, cfg_path) = Config::load(args.config.as_deref())?;
     let sandbox = thor_core::sandbox::init(thor_core::sandbox::Sandbox::from_config(&cfg.sandbox)?);
     let http = thor_core::http_client();
@@ -548,4 +569,25 @@ async fn events(
         Ok(SseEvent::default().id(ev.seq.to_string()).data(data))
     });
     Ok(Sse::new(all).keep_alive(KeepAlive::default()))
+}
+
+async fn update(version: Option<&str>, check: bool) -> anyhow::Result<()> {
+    use thor_core::update;
+    let http = thor_core::http_client();
+    let now = update::current_tag();
+    if check {
+        let rel = update::check(&http, version).await?;
+        eprintln!("thord: {} is {} · running {now}", version.unwrap_or("the latest release"), rel.tag_name);
+        return Ok(());
+    }
+    let o = update::update(&http, version).await?;
+    if o.up_to_date {
+        eprintln!("thord: already up to date ({now})");
+    } else {
+        for path in &o.installed {
+            eprintln!("thord: installed {} at {} (old one kept as .previous)", o.tag, path.display());
+        }
+        eprintln!("thord: restart thord to run {} · a running daemon stays on {now}", o.tag);
+    }
+    Ok(())
 }

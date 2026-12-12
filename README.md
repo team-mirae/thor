@@ -72,6 +72,20 @@ api_key_env = "ANTHROPIC_API_KEY"
 # X-Title = "thor"
 ```
 
+## The terminal UI
+
+`thor` takes the whole terminal. The conversation scrolls at the top; the message box is pinned near the bottom, and the status panel sits under it, always on screen, including while the agent works. Every reading has a label and a word, never just a colour: `STATE ● READY`, `MODEL`, `PROVIDER`, `EFFORT`, `FAST`, `KEY ● SET`, `DIR`, `CONTEXT … % full`, `SANDBOX ● ON`, `MCP`, `SESSION`, `VERSION`. A reading that does not apply says `N/A` and why.
+
+- Type `/` for the command menu: `/providers`, `/models`, `/effort LEVEL`, `/fast on|off`, `/auth`, `/setup`, `/update`, `/compact`, `/clear`, `/status`, `/help`, `/quit`.
+- **ctrl-c** aborts the model's turn and never quits thor. **ctrl-d** or `/quit` leaves.
+- The UI paints the terminal's background ink (#15171A) and text paper (#F6F5F2), and gives the terminal its own colours back on exit. Set `theme = "terminal"` in `thord.toml` to keep your terminal theme. Terminals that ignore OSC 10/11 (macOS Terminal.app) keep their own background.
+
+Effort is sent as `output_config.effort` (Anthropic) or `reasoning_effort` (OpenAI and OpenRouter); fast mode as `speed: "fast"` with the `fast-mode-2026-02-01` beta (Claude Opus 5.5, Fable 5.2, Mythos 5.2) or `service_tier: "fast"` (OpenAI). Set defaults per endpoint with `effort = "high"` and `fast = true`.
+
+## Updating
+
+`thor update` (or `/update` in a session, or `thord update`) downloads the latest release from [github.com/team-mirae/thor/releases](https://github.com/team-mirae/thor/releases), checks it against the release's `SHA256SUMS`, and installs `thor` and `thord` over the current binaries, keeping the old ones as `thor.previous` and `thord.previous`. Running processes keep the old version; the new one applies when they next start. Give a tag (`thor update v0.2.0`) or a commit sha a release was built from (`thor update 564e944`) to install that one; `--check` only reports. Releases are built by `.github/workflows/release.yml` when a `v*` tag matching the crate version is pushed.
+
 ## Brand
 
 Logo files are in [`assets/`](assets/): horizontal and stacked lockups for light and dark grounds, the mark, app icons and favicons. The images above follow your GitHub theme. Use the files as supplied.

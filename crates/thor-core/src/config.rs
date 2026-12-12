@@ -60,7 +60,18 @@ pub struct Endpoint {
     /// call's input passes 80% of it. Defaults to 128000.
     #[serde(default)]
     pub context_window: Option<u64>,
+    /// Reasoning effort sent with every call, e.g. `high`. Unset leaves it
+    /// to the model. Only sent where [`Endpoint::effort_levels`] is not empty.
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// Ask for fast output (Anthropic `speed: "fast"`, OpenAI
+    /// `service_tier: "fast"`). Only sent where [`Endpoint::fast_supported`].
+    #[serde(default)]
+    pub fast: bool,
 }
+
+/// Anthropic models that offer fast mode.
+const ANTHROPIC_FAST: &[&str] = &["claude-opus-5-5", "claude-fable-5-2", "claude-mythos-5-2"];
 
 fn yes() -> bool {
     true
@@ -79,7 +90,45 @@ impl Endpoint {
             headers: Default::default(),
             key_required: true,
             context_window: None,
+            effort: None,
+            fast: false,
         }
+    }
+
+    /// Host of the base URL, lower case, e.g. `api.openai.com`.
+    fn host(&self) -> String {
+        let rest = self.base_url.split_once("://").map(|(_, r)| r).unwrap_or(&self.base_url);
+        rest.split(['/', ':']).next().unwrap_or("").to_ascii_lowercase()
+    }
+
+    /// Effort levels this endpoint accepts, lowest first. Empty when it has no
+    /// effort setting (OpenAI-compatible servers other than OpenAI and OpenRouter).
+    pub fn effort_levels(&self) -> &'static [&'static str] {
+        match self.protocol {
+            Protocol::Anthropic => &["low", "medium", "high", "xhigh", "max"],
+            Protocol::Openai if matches!(self.host().as_str(), "api.openai.com" | "openrouter.ai") => {
+                &["none", "minimal", "low", "medium", "high", "xhigh"]
+            }
+            Protocol::Openai => &[],
+        }
+    }
+
+    /// The effort actually sent: the configured one, if the endpoint has the setting.
+    pub fn effort_sent(&self) -> Option<&str> {
+        self.effort.as_deref().filter(|e| self.effort_levels().contains(e))
+    }
+
+    /// Whether this endpoint and model offer fast mode.
+    pub fn fast_supported(&self) -> bool {
+        match self.protocol {
+            Protocol::Anthropic => ANTHROPIC_FAST.iter().any(|m| self.model().starts_with(m)),
+            Protocol::Openai => self.host() == "api.openai.com",
+        }
+    }
+
+    /// Whether fast mode is requested and sent.
+    pub fn fast_sent(&self) -> bool {
+        self.fast && self.fast_supported()
     }
 
     /// The default model first, then the other listed models, without repeats.
@@ -189,6 +238,19 @@ pub struct Config {
     /// `summary` (default), `truncate` or `off`.
     #[serde(default)]
     pub compaction: crate::compact::Compaction,
+    /// Colours of the full-screen `thor` UI: `dark` (default) paints the
+    /// terminal's background and text in the thor palette; `terminal` keeps
+    /// the terminal's own theme.
+    #[serde(default)]
+    pub theme: Theme,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    Dark,
+    Terminal,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

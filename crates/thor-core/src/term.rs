@@ -33,6 +33,11 @@ pub struct Painter {
 
 impl Painter {
     /// Detect for stdout (`err = false`) or stderr (`err = true`).
+    /// No colour at all (tests, pipes).
+    pub fn plain() -> Self {
+        Self { depth: Depth::None }
+    }
+
     pub fn detect(err: bool) -> Self {
         let tty = if err { std::io::stderr().is_terminal() } else { std::io::stdout().is_terminal() };
         let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
@@ -64,6 +69,16 @@ impl Painter {
     /// Muted grey #A3A6AE for secondary text.
     pub fn dim(&self, s: &str) -> String {
         self.wrap(s, "38;2;163;166;174", "38;5;248", "2")
+    }
+
+    /// Status green #2E9E5B: a state that is fine (READY, SET, ON).
+    pub fn green(&self, s: &str) -> String {
+        self.wrap(s, "38;2;46;158;91", "38;5;35", "32")
+    }
+
+    /// Status amber #D08A00: a state that is busy or needs a look.
+    pub fn amber(&self, s: &str) -> String {
+        self.wrap(s, "38;2;208;138;0", "38;5;172", "33")
     }
 
     pub fn bold(&self, s: &str) -> String {

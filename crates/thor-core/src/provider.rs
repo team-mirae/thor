@@ -85,6 +85,9 @@ pub fn request_url(ep: &Endpoint) -> String {
 /// Add auth headers for the protocol.
 pub fn authorize(req: reqwest::RequestBuilder, ep: &Endpoint, key: Option<&str>) -> reqwest::RequestBuilder {
     let mut req = match ep.protocol {
+        Protocol::Anthropic if ep.fast_sent() => {
+            req.header("anthropic-version", "2023-06-01").header("anthropic-beta", "fast-mode-2026-02-01")
+        }
         Protocol::Anthropic => req.header("anthropic-version", "2023-06-01"),
         Protocol::Openai => req,
     };
@@ -178,8 +181,21 @@ pub fn request_body(ep: &Endpoint, system: &str, history: &[Message], tools: &[T
             })
         }
     };
+    let obj = body.as_object_mut().expect("body is an object");
     if tools.is_empty() {
-        body.as_object_mut().expect("body is an object").remove("tools");
+        obj.remove("tools");
+    }
+    if let Some(e) = ep.effort_sent() {
+        match ep.protocol {
+            Protocol::Anthropic => obj.insert("output_config".into(), json!({"effort": e})),
+            Protocol::Openai => obj.insert("reasoning_effort".into(), json!(e)),
+        };
+    }
+    if ep.fast_sent() {
+        match ep.protocol {
+            Protocol::Anthropic => obj.insert("speed".into(), json!("fast")),
+            Protocol::Openai => obj.insert("service_tier".into(), json!("fast")),
+        };
     }
     body
 }
@@ -477,6 +493,32 @@ mod tests {
 
     fn ep(protocol: Protocol, base: &str) -> Endpoint {
         Endpoint::new("x", base, protocol)
+    }
+
+    #[test]
+    fn effort_and_fast_only_where_supported() {
+        let mut a = ep(Protocol::Anthropic, "https://api.anthropic.com");
+        a.model = Some("claude-opus-5-5".into());
+        a.effort = Some("high".into());
+        a.fast = true;
+        let b = request_body(&a, "s", &[], &[]);
+        assert_eq!(b["output_config"]["effort"], "high");
+        assert_eq!(b["speed"], "fast");
+        a.model = Some("claude-sonnet-5-5".into());
+        let b = request_body(&a, "s", &[], &[]);
+        assert!(b.get("speed").is_none());
+        let mut o = ep(Protocol::Openai, "https://api.openai.com/v1");
+        o.effort = Some("low".into());
+        o.fast = true;
+        let b = request_body(&o, "s", &[], &[]);
+        assert_eq!(b["reasoning_effort"], "low");
+        assert_eq!(b["service_tier"], "fast");
+        let mut l = ep(Protocol::Openai, "http://127.0.0.1:11434/v1");
+        l.effort = Some("low".into());
+        l.fast = true;
+        let b = request_body(&l, "s", &[], &[]);
+        assert!(b.get("reasoning_effort").is_none() && b.get("service_tier").is_none());
+        assert!(l.effort_levels().is_empty() && !l.fast_supported());
     }
 
     #[test]

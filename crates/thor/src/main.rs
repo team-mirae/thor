@@ -63,6 +63,15 @@ enum Cmd {
     SelfTest,
     /// List saved sessions.
     Sessions,
+    /// Download a release of thor and thord from github.com/team-mirae/thor and
+    /// install it over these binaries. It applies the next time they start.
+    Update {
+        /// A release tag (v0.2.0) or a commit sha a release was built from. Default: the latest release.
+        version: Option<String>,
+        /// Only say which release that is; install nothing.
+        #[arg(long)]
+        check: bool,
+    },
     /// Save, list or remove endpoint API keys. Without a subcommand, opens a picker.
     Auth {
         #[command(subcommand)]
@@ -179,6 +188,7 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
         }
         Some(Cmd::SelfTest) => return self_test(&cfg, p).await,
         Some(Cmd::Sessions) => return list_sessions(p),
+        Some(Cmd::Update { version, check }) => return update_cmd(p, version.as_deref(), check).await.map(|_| ()),
         Some(Cmd::Auth { action }) => return auth_cmd(&cfg, action, p),
         Some(Cmd::Acp { endpoint }) => {
             cfg.pick(endpoint.as_deref())?;
@@ -228,7 +238,18 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
     agent.session_id = id.clone();
 
     let full = interactive && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-    let screen = if full { prompt_ui::Screen::enter(&prompt_ui::splash(p, &splash_info(p, &agent, &id))).ok() } else { None };
+    let screen = if full { {
+        let dark = cfg.theme == thor_core::config::Theme::Dark;
+        if dark {
+            // A panic must not leave the terminal in thor's colours.
+            let prev = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                prompt_ui::restore_terminal();
+                prev(info);
+            }));
+        }
+        prompt_ui::Screen::enter(&prompt_ui::splash(p, &splash_info(p, &agent, &id)), dark).ok()
+    } } else { None };
     if screen.is_none() {
         header(p, &agent, &id);
     }
@@ -244,13 +265,18 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
         let text = match next.take() {
             Some(t) => t,
             None if !interactive => break,
-            None => match host.read_prompt().await {
-                Some(t) if t.trim().is_empty() => continue,
-                Some(t) => t,
-                None => break,
-            },
+            None => {
+                host.refresh(&agent);
+                match host.read_prompt().await {
+                    Some(t) if t.trim().is_empty() => continue,
+                    Some(t) => t,
+                    None => break,
+                }
+            }
         };
         if text.trim() == "/compact" {
+            host.refresh(&agent);
+            host.set_state(prompt_ui::State::Compacting);
             let outcome = tokio::select! {
                 r = agent.compact(&mut host) => Some(r),
                 _ = tokio::signal::ctrl_c() => None,
@@ -290,6 +316,20 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
                     models_cmd(p, &cfg_path, &mut agent, arg, host.can_take_over()).await;
                     continue;
                 }
+                ("update", arg) => {
+                    if let Ok(Some(tag)) = update_cmd(p, arg, false).await {
+                        host.staged = Some(tag);
+                    }
+                    continue;
+                }
+                ("effort", arg) => {
+                    effort_cmd(p, &mut agent, arg);
+                    continue;
+                }
+                ("fast", arg) => {
+                    fast_cmd(p, &mut agent, arg);
+                    continue;
+                }
                 _ => {}
             }
             if slash(cmd, &mut agent, &cfg, p, &host) {
@@ -305,6 +345,8 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
             }
         }
         let started = Instant::now();
+        host.refresh(&agent);
+        host.set_state(prompt_ui::State::Thinking);
         let outcome = tokio::select! {
             r = agent.run(&text, &mut host) => Some(r),
             _ = tokio::signal::ctrl_c() => None,
@@ -827,6 +869,157 @@ fn list_sessions(p: Painter) -> anyhow::Result<()> {
 
 /// Everything the prompt panel shows about the session, as label/value rows.
 /// Nothing is abbreviated away: each row says what it is and where it comes from.
+/// `thor update` and `/update`: install a release next to this binary.
+/// Returns the tag installed, if any.
+async fn update_cmd(p: Painter, version: Option<&str>, check: bool) -> anyhow::Result<Option<String>> {
+    use thor_core::update;
+    let http = thor_core::http_client();
+    let now = update::current_tag();
+    if check {
+        let rel = update::check(&http, version).await?;
+        let note = if rel.tag_name == now { "this is the version running" } else { "run thor update to install it" };
+        eprintln!("{}", p.dim(&format!("  {} is {} · running {now} · {note}", version.unwrap_or("the latest release"), rel.tag_name)));
+        return Ok(None);
+    }
+    eprintln!("{}", p.dim(&format!("  looking up {} in github.com/{}…", version.unwrap_or("the latest release"), update::REPO)));
+    match update::update(&http, version).await {
+        Ok(o) if o.up_to_date => {
+            eprintln!("{}", p.dim(&format!("  already up to date: {now} is the latest release")));
+            Ok(None)
+        }
+        Ok(o) => {
+            for path in &o.installed {
+                eprintln!("{}", p.dim(&format!("  installed {} {} (the old one is kept as {}.previous)", o.tag, tilde(path), path.file_name().and_then(|n| n.to_str()).unwrap_or(""))));
+            }
+            eprintln!("{}", p.dim(&format!("  {} applies the next time thor (and thord) start · running {now} until then", o.tag)));
+            Ok(Some(o.tag))
+        }
+        Err(e) => {
+            eprintln!("{} {e}", p.red("update failed:"));
+            Ok(None)
+        }
+    }
+}
+
+/// `/effort [LEVEL]`: set or show the reasoning effort for this session.
+fn effort_cmd(p: Painter, agent: &mut Agent, arg: Option<&str>) {
+    let ep = &mut agent.endpoint;
+    let levels = ep.effort_levels();
+    if levels.is_empty() {
+        eprintln!("{}", p.dim(&format!("  {} has no effort setting; nothing is sent", ep.name)));
+        return;
+    }
+    match arg {
+        None => {
+            let now = ep.effort_sent().unwrap_or("default (the model decides)");
+            eprintln!("{}", p.dim(&format!("  effort {now} · levels: {} · /effort LEVEL or /effort default", levels.join(", "))));
+        }
+        Some("default") => {
+            ep.effort = None;
+            eprintln!("{}", p.dim("  effort default (the model decides) for this session"));
+        }
+        Some(l) if levels.contains(&l) => {
+            ep.effort = Some(l.to_owned());
+            eprintln!("{}", p.dim(&format!("  effort {l} for this session")));
+        }
+        Some(l) => eprintln!("{} {} takes {}, or default; not {l}", p.red("error:"), ep.name, levels.join(", ")),
+    }
+}
+
+/// `/fast [on|off]`: turn fast mode on or off for this session.
+fn fast_cmd(p: Painter, agent: &mut Agent, arg: Option<&str>) {
+    let ep = &mut agent.endpoint;
+    if !ep.fast_supported() {
+        eprintln!("{}", p.dim(&format!("  fast mode is not offered by {} with {}", ep.name, ep.model())));
+        return;
+    }
+    ep.fast = match arg {
+        None => !ep.fast,
+        Some("on") => true,
+        Some("off") => false,
+        Some(a) => {
+            eprintln!("{} /fast takes on or off, not {a}", p.red("error:"));
+            return;
+        }
+    };
+    eprintln!("{}", p.dim(&format!("  fast mode {} for this session", if ep.fast { "on" } else { "off" })));
+}
+
+/// The CONTEXT reading: the last call's input against the window.
+fn context_field(used: u64, window: u64) -> prompt_ui::Field {
+    use prompt_ui::{Field, Tone};
+    let pct = (used * 100).checked_div(window).unwrap_or(0);
+    let tone = match pct {
+        0..60 => Tone::Plain,
+        60..80 => Tone::Busy,
+        _ => Tone::Bad,
+    };
+    let note = if pct >= 80 { " - compacting next" } else { "" };
+    Field::new("CONTEXT", format!("{} / {} tokens · {pct}% full{note}", group(used), group(window)), tone)
+}
+
+/// Every reading on the status panel after STATE, each spelled out in words.
+fn panel_fields(agent: &Agent) -> Vec<prompt_ui::Field> {
+    use prompt_ui::{Field, Tone};
+    use thor_core::auth::KeySource;
+    let ep = &agent.endpoint;
+    let api = match ep.protocol {
+        thor_core::config::Protocol::Anthropic => "Anthropic API",
+        thor_core::config::Protocol::Openai => "OpenAI API",
+    };
+    let host = ep.base_url.split_once("://").map(|(_, r)| r).unwrap_or(&ep.base_url).trim_end_matches('/');
+    let effort = if ep.effort_levels().is_empty() {
+        Field::new("EFFORT", "N/A - this endpoint has no effort setting", Tone::Plain)
+    } else {
+        match (ep.effort_sent(), &ep.effort) {
+            (Some(e), _) => Field::new("EFFORT", e.to_uppercase(), Tone::Plain),
+            (None, Some(e)) => Field::new("EFFORT", format!("{e} NOT SENT - not a level here"), Tone::Bad),
+            (None, None) => Field::new("EFFORT", "DEFAULT - the model decides", Tone::Plain),
+        }
+    };
+    let fast = if !ep.fast_supported() {
+        Field::new("FAST", "N/A - not offered for this model", Tone::Plain)
+    } else if ep.fast {
+        Field::new("FAST", "ON", Tone::Good)
+    } else {
+        Field::new("FAST", "OFF", Tone::Plain)
+    };
+    let key = if !ep.key_required {
+        Field::new("KEY", "NOT NEEDED", Tone::Plain)
+    } else {
+        match ep.key_source() {
+            KeySource::Env(v) => Field::new("KEY", format!("SET - from ${v}"), Tone::Good),
+            KeySource::Saved => Field::new("KEY", "SET - saved with /auth", Tone::Good),
+            KeySource::None => Field::new("KEY", "MISSING - /auth to add", Tone::Bad),
+        }
+    };
+    let sandbox = match thor_core::sandbox::active().backend {
+        thor_core::sandbox::Backend::None => Field::new("SANDBOX", "OFF - commands run unrestricted", Tone::Bad),
+        b => Field::new("SANDBOX", format!("ON - {}", b.name()), Tone::Good),
+    };
+    let mcp = match &agent.mcp {
+        None => Field::new("MCP", "NONE CONFIGURED", Tone::Plain),
+        Some(m) => {
+            let st = m.status();
+            let ok = st.iter().filter(|s| s.ok).count();
+            let tone = if ok == st.len() { Tone::Good } else { Tone::Bad };
+            Field::new("MCP", format!("{ok} OF {} SERVERS UP", st.len()), tone)
+        }
+    };
+    vec![
+        Field::new("MODEL", ep.model(), Tone::Plain),
+        Field::new("PROVIDER", format!("{} · {api} · {host}", ep.name), Tone::Plain),
+        effort,
+        fast,
+        key,
+        Field::new("DIR", tilde(&agent.cwd), Tone::Plain),
+        context_field(agent.usage.input_tokens, ep.context_window()),
+        sandbox,
+        mcp,
+        Field::new("SESSION", agent.session_id.clone(), Tone::Plain),
+    ]
+}
+
 fn status_lines(agent: &Agent, cfg_path: Option<&Path>) -> Vec<(String, String)> {
     use thor_core::auth::KeySource;
     let ep = &agent.endpoint;
@@ -869,6 +1062,15 @@ fn status_lines(agent: &Agent, cfg_path: Option<&Path>) -> Vec<(String, String)>
     vec![
         ("endpoint".into(), format!("{} · {} · {}", ep.name, protocol, ep.base_url)),
         ("model".into(), format!("{} · /models to change", ep.model())),
+        ("effort".into(), match (ep.effort_levels(), ep.effort_sent()) {
+            ([], _) => "n/a - this endpoint has no effort setting".to_owned(),
+            (l, Some(e)) => format!("{e} · levels: {} · /effort to change", l.join(", ")),
+            (l, None) => format!("default (the model decides) · levels: {} · /effort to change", l.join(", ")),
+        }),
+        ("fast mode".into(), match (ep.fast_supported(), ep.fast) {
+            (false, _) => "n/a - not offered for this endpoint and model".to_owned(),
+            (true, on) => format!("{} · /fast to toggle", if on { "on" } else { "off" }),
+        }),
         ("API key".into(), key),
         ("directory".into(), tilde(&agent.cwd)),
         ("session".into(), format!("{} · resume later with thor --resume {}", agent.session_id, agent.session_id)),
@@ -899,6 +1101,14 @@ struct Cli {
     tasks: std::collections::HashMap<String, String>,
     /// Prompts sent this run, for up/down recall.
     history: Vec<String>,
+    /// The readings on the status panel, refreshed at every prompt and turn.
+    fields: Vec<prompt_ui::Field>,
+    /// What thor is doing, the first reading on the panel.
+    state: prompt_ui::State,
+    /// The endpoint's context window, for the CONTEXT reading mid-turn.
+    window: u64,
+    /// A release installed by /update this run, applied on the next start.
+    staged: Option<String>,
 }
 
 impl Cli {
@@ -916,7 +1126,36 @@ impl Cli {
                 }
             });
         }
-        Self { p, interactive, lines, want, waiting: false, text_open: false, screen: None, tasks: Default::default(), history: Vec::new() }
+        Self { p, interactive, lines, want, waiting: false, text_open: false, screen: None, tasks: Default::default(), history: Vec::new(), fields: Vec::new(), state: prompt_ui::State::Ready, window: 0, staged: None }
+    }
+
+    /// Re-read every panel reading from the agent.
+    fn refresh(&mut self, agent: &Agent) {
+        self.window = agent.endpoint.context_window();
+        self.fields = panel_fields(agent);
+        let version = match &self.staged {
+            None => prompt_ui::Field::new("VERSION", thor_core::update::current_tag(), prompt_ui::Tone::Plain),
+            Some(t) => prompt_ui::Field::new(
+                "VERSION",
+                format!("{} RUNNING · {t} INSTALLED - restart thor to use it", thor_core::update::current_tag()),
+                prompt_ui::Tone::Busy,
+            ),
+        };
+        self.fields.push(version);
+    }
+
+    /// Change the state reading and redraw the panel if it changed.
+    fn set_state(&mut self, state: prompt_ui::State) {
+        if self.state != state {
+            self.state = state;
+            self.show();
+        }
+    }
+
+    fn show(&self) {
+        if let Some(sc) = &self.screen {
+            let _ = sc.show(self.p, &self.state, &self.fields);
+        }
     }
 
     async fn next_line(&mut self) -> Option<String> {
@@ -953,8 +1192,9 @@ impl Cli {
 
     async fn read_prompt(&mut self) -> Option<String> {
         if let Some(sc) = self.screen.as_mut().filter(|_| self.interactive && !self.waiting) {
-            let (p, hist) = (self.p, self.history.clone());
-            let line = match tokio::task::block_in_place(|| prompt_ui::read(p, &hist, sc)) {
+            let (p, hist, fields) = (self.p, self.history.clone(), self.fields.clone());
+            self.state = prompt_ui::State::Ready;
+            let line = match tokio::task::block_in_place(|| prompt_ui::read(p, &hist, &fields, sc)) {
                 Ok(l) => l,
                 Err(e) => {
                     eprintln!("{} {e}", p.red("error:"));
@@ -994,6 +1234,7 @@ impl Host for Cli {
         let p = self.p;
         match ev {
             EventKind::TextDelta { text } => {
+                self.set_state(prompt_ui::State::Replying);
                 print!("{text}");
                 let _ = std::io::stdout().flush();
                 self.text_open = !text.ends_with('\n');
@@ -1003,11 +1244,19 @@ impl Host for Cli {
                 if tool == thor_core::subagent::TOOL {
                     self.tasks.insert(call_id, summary.clone());
                 }
+                self.set_state(prompt_ui::State::Tool(tool.clone()));
                 eprintln!("  {} {}", p.red(&format!("{tool:<5}")), one_line(&summary));
             }
             EventKind::ToolResult { ok, summary, .. } => {
                 let s = format!("        {}", one_line(&summary));
                 eprintln!("{}", if ok { p.dim(&s) } else { p.red(&s) });
+                self.set_state(prompt_ui::State::Thinking);
+            }
+            EventKind::Usage { input_tokens, .. } => {
+                if let Some(f) = self.fields.iter_mut().find(|f| f.label == "CONTEXT") {
+                    *f = context_field(input_tokens, self.window);
+                }
+                self.show();
             }
             EventKind::PermissionRequest { tool, summary, rule, .. } => {
                 self.end_text();
@@ -1016,6 +1265,7 @@ impl Host for Cli {
                     None => "no rule matched".into(),
                 };
                 eprintln!("  {} {tool} {}  {}", p.red_tag(" ASK "), one_line(&summary), p.dim(&why));
+                self.set_state(prompt_ui::State::Asking(tool.clone()));
             }
             EventKind::Error { message } => {
                 self.end_text();
@@ -1023,6 +1273,10 @@ impl Host for Cli {
             }
             EventKind::Compacted { before_tokens, after_messages, strategy } => {
                 self.end_text();
+                if let Some(f) = self.fields.iter_mut().find(|f| f.label == "CONTEXT") {
+                    *f = context_field(0, self.window);
+                }
+                self.show();
                 eprintln!("{}", p.dim(&compacted_line(before_tokens, after_messages, &strategy)));
             }
             EventKind::Subagent { call_id, event } => {
@@ -1058,6 +1312,7 @@ impl Host for Cli {
                     return Decision::Deny;
                 };
                 if let Some(d) = parse_answer(&line) {
+                    self.set_state(prompt_ui::State::Thinking);
                     return d;
                 }
             }

@@ -20,6 +20,7 @@ pub mod term;
 #[cfg(test)]
 pub(crate) mod testutil;
 pub mod tools;
+pub mod update;
 
 pub use reqwest;
 

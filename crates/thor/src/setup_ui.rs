@@ -91,7 +91,7 @@ pub async fn wizard(p: Painter, cfg: Option<&Config>, path: &Path) -> anyhow::Re
 }
 
 /// Offer the endpoint's model list; fall back to typing one.
-async fn pick_model(p: Painter, ep: &Endpoint, suggested: &str) -> anyhow::Result<Option<String>> {
+pub async fn pick_model(p: Painter, ep: &Endpoint, suggested: &str) -> anyhow::Result<Option<String>> {
     eprintln!("{}", p.dim("  fetching models…"));
     match thor_core::provider::list_models(&thor_core::http_client(), ep).await {
         Ok(mut ids) if !ids.is_empty() => {

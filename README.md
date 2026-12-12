@@ -38,6 +38,8 @@ thor runs an agent against any model provider you configure. It has two entry po
 
 Run `thor setup` (or `/setup` in a session). Pick a provider, confirm the URL, paste the key, and pick a model from the list the endpoint returns. It writes the endpoint into your config file, `$THOR_CONFIG` or else `~/.config/thor/thord.toml`, and keeps any comments already in it.
 
+Inside a session, `/providers` lists your endpoints with their model and key status; pick one to switch, or pick **+ add a provider…** to run the same setup. `/models` lists the current endpoint's models; the one you pick is used for the rest of the session, and you can also save it as the endpoint's default. `/providers NAME` and `/models ID` switch directly.
+
 Presets: Anthropic, OpenAI, OpenRouter, Google Gemini, Groq, Mistral, xAI, DeepSeek, Ollama, and custom OpenAI- or Anthropic-compatible endpoints.
 
 Without prompts:

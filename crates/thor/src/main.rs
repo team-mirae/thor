@@ -222,25 +222,25 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
             },
         };
         if let Some(cmd) = text.trim().strip_prefix('/') {
-            if cmd.trim() == "setup" {
-                if !host.can_take_over() {
-                    eprintln!("{}", p.dim("  /setup needs a terminal; use `thor setup`"));
-                } else {
-                    match setup_ui::wizard(p, Some(&cfg), &cfg_path).await.and_then(|added| {
-                        Ok((added, Config::load(Some(&cfg_path))?.0))
-                    }) {
-                        Ok((Some(name), fresh)) => {
-                            cfg = fresh;
-                            if let Ok(ep) = cfg.pick(Some(&name)) {
-                                agent.endpoint = ep.clone();
-                                eprintln!("{}", p.dim(&format!("  endpoint {} · {}", ep.name, ep.base_url)));
-                            }
-                        }
-                        Ok((None, _)) => {}
-                        Err(e) => eprintln!("{} {e:#}", p.red("error:")),
+            let mut words = cmd.split_whitespace();
+            match (words.next().unwrap_or(""), words.next()) {
+                ("setup", None) => {
+                    if !host.can_take_over() {
+                        eprintln!("{}", p.dim("  /setup needs a terminal; use `thor setup`"));
+                    } else {
+                        run_setup(p, &mut cfg, &cfg_path, &mut agent).await;
                     }
+                    continue;
                 }
-                continue;
+                ("providers" | "provider", None) if host.can_take_over() => {
+                    providers_menu(p, &mut cfg, &cfg_path, &mut agent).await;
+                    continue;
+                }
+                ("models" | "model", arg) => {
+                    models_cmd(p, &cfg_path, &mut agent, arg, host.can_take_over()).await;
+                    continue;
+                }
+                _ => {}
             }
             if slash(cmd, &mut agent, &cfg, p, &host) {
                 break;
@@ -300,7 +300,7 @@ fn slash(cmd: &str, agent: &mut Agent, cfg: &Config, p: Painter, host: &Cli) -> 
                 eprintln!("{} {e:#}", p.red("error:"));
             }
         }
-        "endpoint" => match parts.next() {
+        "endpoint" | "providers" | "provider" => match parts.next() {
             None if host.can_take_over() => {
                 let names: Vec<&str> = cfg.names().collect();
                 let rows: Vec<String> = cfg
@@ -337,9 +337,98 @@ fn slash(cmd: &str, agent: &mut Agent, cfg: &Config, p: Painter, host: &Cli) -> 
             agent.history.clear();
             eprintln!("{}", p.dim("  history cleared"));
         }
-        _ => eprintln!("{}", p.dim("  /endpoint [NAME] · /auth · /setup · /clear · /quit")),
+        _ => eprintln!(
+            "{}",
+            p.dim("  /providers [NAME] · /models [ID] · /auth · /setup · /clear · /quit")
+        ),
     }
     false
+}
+
+/// Run the setup wizard, reload the config and switch to the new endpoint.
+async fn run_setup(p: Painter, cfg: &mut Config, cfg_path: &std::path::Path, agent: &mut Agent) {
+    match setup_ui::wizard(p, Some(cfg), cfg_path)
+        .await
+        .and_then(|added| Ok((added, Config::load(Some(cfg_path))?.0)))
+    {
+        Ok((Some(name), fresh)) => {
+            *cfg = fresh;
+            if let Ok(ep) = cfg.pick(Some(&name)) {
+                agent.endpoint = ep.clone();
+                eprintln!("{}", p.dim(&format!("  endpoint {} · {} · {}", ep.name, ep.base_url, ep.model())));
+            }
+        }
+        Ok((None, _)) => {}
+        Err(e) => eprintln!("{} {e:#}", p.red("error:")),
+    }
+}
+
+/// `/providers`: switch between configured endpoints, or add a new provider.
+async fn providers_menu(p: Painter, cfg: &mut Config, cfg_path: &std::path::Path, agent: &mut Agent) {
+    let w = cfg.names().map(str::len).max().unwrap_or(4);
+    let mut rows: Vec<String> = cfg
+        .endpoints
+        .iter()
+        .map(|e| {
+            let key = if !e.key_required {
+                "no key needed"
+            } else if e.api_key().is_some() {
+                "key set"
+            } else {
+                "no key"
+            };
+            format!("{:<w$}  {}  {}", e.name, p.dim(&format!("{} · {}", e.model(), e.base_url)), p.dim(&format!("({key})")))
+        })
+        .collect();
+    rows.push(p.dim("+ add a provider…"));
+    let start = cfg.names().position(|n| n == agent.endpoint.name).unwrap_or(0);
+    match tokio::task::block_in_place(|| auth_ui::pick(p, "Providers", &rows, start)) {
+        Ok(Some(i)) if i < cfg.endpoints.len() => {
+            let ep = &cfg.endpoints[i];
+            agent.endpoint = ep.clone();
+            eprintln!("{}", p.dim(&format!("  endpoint {} · {} · {}", ep.name, ep.base_url, ep.model())));
+            if ep.key_required && ep.api_key().is_none() {
+                eprintln!("{}", p.dim("  no API key yet · /auth to set one"));
+            }
+        }
+        Ok(Some(_)) => run_setup(p, cfg, cfg_path, agent).await,
+        Ok(None) => {}
+        Err(e) => eprintln!("{} {e}", p.red("error:")),
+    }
+}
+
+/// `/models [ID]`: pick the model for this session, optionally saving it as
+/// the endpoint's default.
+async fn models_cmd(p: Painter, cfg_path: &std::path::Path, agent: &mut Agent, arg: Option<&str>, tty: bool) {
+    let chosen = match arg {
+        Some(id) => id.to_owned(),
+        None if !tty => {
+            if let Err(e) = setup_ui::print_models(p, &agent.endpoint).await {
+                eprintln!("{} {e}", p.red("error:"));
+            }
+            return;
+        }
+        None => match setup_ui::pick_model(p, &agent.endpoint, agent.endpoint.model()).await {
+            Ok(Some(m)) if !m.is_empty() => m,
+            Ok(_) => return,
+            Err(e) => {
+                eprintln!("{} {e:#}", p.red("error:"));
+                return;
+            }
+        },
+    };
+    agent.endpoint.model = Some(chosen.clone());
+    eprintln!("{}", p.dim(&format!("  model {chosen} · endpoint {}", agent.endpoint.name)));
+    if !tty {
+        return;
+    }
+    let rows = vec!["Just this session".to_owned(), format!("Also save as {}'s default", agent.endpoint.name)];
+    if let Ok(Some(1)) = tokio::task::block_in_place(|| auth_ui::pick(p, "Keep it?", &rows, 0)) {
+        match thor_core::setup::set_model(cfg_path, &agent.endpoint.name, &chosen) {
+            Ok(()) => eprintln!("{}", p.dim(&format!("  saved in {}", cfg_path.display()))),
+            Err(e) => eprintln!("{} {e}", p.red("error:")),
+        }
+    }
 }
 
 /// `thor setup`: the guided way to add a provider.

@@ -17,10 +17,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-14, target: aarch64-apple-darwin }
-          - { os: macos-13, target: x86_64-apple-darwin }
-          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          # native: tests run on this runner; Intel macOS is cross-built on Apple silicon.
+          - { os: macos-latest, target: aarch64-apple-darwin, native: true }
+          - { os: macos-latest, target: x86_64-apple-darwin, native: false }
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, native: true }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, native: true }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -32,7 +33,8 @@ jobs:
         run: |
           want="v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
           test "$want" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME but Cargo.toml says $want"; exit 1; }
-      - run: cargo test --workspace --locked
+      - if: matrix.native
+        run: cargo test --workspace --locked
       - run: cargo build --release --locked --target ${{ matrix.target }} -p thor -p thord
       - name: Package
         shell: bash

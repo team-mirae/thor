@@ -111,6 +111,9 @@ pub struct Config {
     pub endpoints: Vec<Endpoint>,
     #[serde(default)]
     pub daemon: DaemonConfig,
+    /// OS sandbox for the `bash` tool and write checks for `write` and `edit`.
+    #[serde(default)]
+    pub sandbox: crate::sandbox::SandboxConfig,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

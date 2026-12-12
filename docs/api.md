@@ -22,7 +22,7 @@ Auth is the stub module: every request is allowed. Operators replace it.
   "version": "0.1.0",
   "listen": { "unix": "/run/user/501/thord.sock", "web": "http://127.0.0.1:7420" },
   "auth": "stub",
-  "sandbox": "none",
+  "sandbox": "sandbox-exec",
   "selftest": [
     { "endpoint": "Provider", "status": "ok", "detail": "401 to the fake key, as expected", "ms": 312 },
     { "endpoint": "pxpipe", "status": "warn", "detail": "200 to a request with no valid credentials", "ms": 41 }
@@ -32,6 +32,21 @@ Auth is the stub module: every request is allowed. Operators replace it.
 ```
 
 `status` is `ok`, `warn` or `error` (the probe could not connect).
+
+`sandbox` is the backend confining the `bash` tool: `sandbox-exec` (macOS
+Seatbelt), `bwrap` (Linux bubblewrap) or `none`. Under a sandbox, commands and
+the `write`/`edit` tools may only write inside the session's working directory,
+the temp directories and any `[sandbox] allow_write` paths. Reads and network
+are not restricted. The operator sets it in `thord.toml`:
+
+```toml
+[sandbox]
+mode = "auto"              # auto | none | sandbox-exec | bwrap
+allow_write = ["~/.cargo"]
+```
+
+`auto` uses the native backend if installed, else `none`. Naming a backend that
+is not installed stops `thord` from starting.
 
 ## Endpoints
 

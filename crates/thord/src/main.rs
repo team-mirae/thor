@@ -61,6 +61,7 @@ impl App {
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let (cfg, cfg_path) = Config::load(args.config.as_deref())?;
+    let sandbox = thor_core::sandbox::init(thor_core::sandbox::Sandbox::from_config(&cfg.sandbox)?);
     let http = thor_core::http_client();
 
     if args.selftest {
@@ -101,7 +102,7 @@ async fn main() -> anyhow::Result<()> {
     eprintln!("thord {} · config {}", env!("CARGO_PKG_VERSION"), cfg_path.display());
     eprintln!("  sessions  {}", dir.display());
     eprintln!("  auth      stub: every request is allowed");
-    eprintln!("  sandbox   none");
+    eprintln!("  sandbox   {}", sandbox.backend.name());
 
     // Self-test in the background; /readyz turns 200 when it finishes.
     {
@@ -254,7 +255,7 @@ async fn status(AxState(app): AxState<Shared>) -> Json<serde_json::Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "listen": { "unix": app.unix, "web": app.web },
         "auth": "stub",
-        "sandbox": "none",
+        "sandbox": thor_core::sandbox::active().backend.name(),
         "selftest": probes,
         "selftest_at": at,
     }))

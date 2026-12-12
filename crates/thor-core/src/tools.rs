@@ -104,6 +104,14 @@ pub fn call_summary(tool: &str, input: &Value) -> String {
     }
 }
 
+fn check_writable(cwd: &Path, full: &Path, shown: &str) -> Result<(), Outcome> {
+    if crate::sandbox::active().may_write(cwd, full) {
+        Ok(())
+    } else {
+        Err(Outcome::err(format!("{shown}: outside the sandbox; writes are limited to the working directory and temp")))
+    }
+}
+
 fn resolve(cwd: &Path, p: &str) -> PathBuf {
     let p = Path::new(p);
     if p.is_absolute() {
@@ -158,6 +166,7 @@ async fn write(input: &Value, cwd: &Path) -> Result<Outcome, Outcome> {
     let path = str_arg(input, "path")?;
     let content = str_arg(input, "content")?;
     let full = resolve(cwd, path);
+    check_writable(cwd, &full, path)?;
     if let Some(dir) = full.parent() {
         tokio::fs::create_dir_all(dir).await.map_err(|e| Outcome::err(format!("{path}: {e}")))?;
     }
@@ -174,6 +183,7 @@ async fn edit(input: &Value, cwd: &Path) -> Result<Outcome, Outcome> {
         return Err(Outcome::err("old_string must not be empty; use write to create a file"));
     }
     let full = resolve(cwd, path);
+    check_writable(cwd, &full, path)?;
     let text = tokio::fs::read_to_string(&full).await.map_err(|e| Outcome::err(format!("{path}: {e}")))?;
     let n = text.matches(old).count();
     let updated = match (n, all) {
@@ -271,16 +281,16 @@ async fn bash(input: &Value, cwd: &Path) -> Result<Outcome, Outcome> {
     let command = str_arg(input, "command")?;
     let ms = input["timeout_ms"].as_u64().unwrap_or(BASH_DEFAULT_MS).clamp(1, BASH_MAX_MS);
     let shell = if Path::new("/bin/bash").exists() { "/bin/bash" } else { "/bin/sh" };
-    let child = tokio::process::Command::new(shell)
-        .arg("-c")
-        .arg(command)
+    let (program, args) = crate::sandbox::active().wrap(shell, command, cwd);
+    let child = tokio::process::Command::new(&program)
+        .args(&args)
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
         .output();
     let out = match tokio::time::timeout(Duration::from_millis(ms), child).await {
         Err(_) => return Err(Outcome::err(format!("timed out after {} s", ms / 1000))),
-        Ok(Err(e)) => return Err(Outcome::err(format!("could not start {shell}: {e}"))),
+        Ok(Err(e)) => return Err(Outcome::err(format!("could not start {program}: {e}"))),
         Ok(Ok(o)) => o,
     };
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();

@@ -5,6 +5,7 @@ pub mod config;
 pub mod events;
 pub mod permissions;
 pub mod provider;
+pub mod sandbox;
 pub mod selftest;
 pub mod sse;
 pub mod term;

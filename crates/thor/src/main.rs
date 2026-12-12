@@ -73,6 +73,12 @@ enum Cmd {
     SelfTest,
     /// List saved sessions.
     Sessions,
+    /// Defense: typed-model checks (Jev or compatible) of tool calls, prompts and output.
+    #[command(alias = "defence")]
+    Defense {
+        #[command(subcommand)]
+        action: Option<DefenseCmd>,
+    },
     /// Download a release of thor and thord from github.com/team-mirae/thor and
     /// install it over these binaries. It applies the next time they start.
     Update {
@@ -146,6 +152,24 @@ enum EpCmd {
 }
 
 #[derive(Subcommand)]
+enum DefenseCmd {
+    /// Show the settings and whether each typed model is reachable.
+    Status,
+    /// Save the API key for a typed model (default: typesafe), typed masked.
+    Key {
+        /// Provider name from [defense] providers.
+        #[arg(default_value = "typesafe")]
+        provider: String,
+    },
+    /// Run the bundled controlled tests against the typed model and compare each verdict with the expected one.
+    Test {
+        /// Print every question's probability, not just the verdict.
+        #[arg(long)]
+        verbose: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum AuthCmd {
     /// Show where each endpoint gets its key.
     List,
@@ -214,6 +238,7 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
         }
         Some(Cmd::SelfTest) => return self_test(&cfg, p).await,
         Some(Cmd::Sessions) => return list_sessions(p),
+        Some(Cmd::Defense { action }) => return defense_cmd(&cfg, action.unwrap_or(DefenseCmd::Status), p).await,
         Some(Cmd::Update { version, check }) => {
             return update_cmd(p, version.as_deref(), check).await.map(|_| ());
         }
@@ -1444,6 +1469,81 @@ async fn update_cmd(
             Ok(None)
         }
     }
+}
+
+/// `thor defense status|key|test`.
+async fn defense_cmd(cfg: &Config, action: DefenseCmd, p: Painter) -> anyhow::Result<()> {
+    use thor_core::defense::{self, Level};
+    let d = &cfg.defense;
+    let http = thor_core::http_client();
+    match action {
+        DefenseCmd::Status => {
+            let onoff = |b: bool| if b { "ON" } else { "OFF" };
+            println!("  tool calls {}   prompts {}   output {}", onoff(d.tool_calls), onoff(d.prompts), onoff(d.output));
+            println!(
+                "  thresholds: yes above {:.2}, no below {:.2}, between = {} · hold UNSAFE calls {} s · output every {} s",
+                d.yes,
+                d.no,
+                if d.unsettled_is_unsafe { "UNSAFE" } else { "SAFE" },
+                d.hold_secs,
+                d.interval_secs
+            );
+            for prov in &d.providers {
+                let key = if prov.api_key().is_some() { "key SET" } else { "key MISSING - thor defense key" };
+                let probe = defense::ToolCall { user_request: "list files", tool: "bash", sandbox: "sandboxed", cwd: "/w", args: serde_json::json!({"command": "ls"}), ..Default::default() };
+                let started = Instant::now();
+                let reach = match defense::ask(&http, prov, &probe.state(), &defense::TOOL_QUESTIONS[..1]).await {
+                    Ok(_) => p.green(&format!("● REACHABLE {} ms", started.elapsed().as_millis())),
+                    Err(e) => p.red(&format!("● DOWN - {e}")),
+                };
+                println!("  provider {} · {} · {} · {key} · {reach}", prov.name, prov.model, prov.url);
+            }
+            if d.providers.iter().all(|pr| pr.api_key().is_none()) {
+                println!("{}", p.dim("  no typed model has a key: checks would be skipped (fail open) with a warning"));
+            }
+        }
+        DefenseCmd::Key { provider } => {
+            let prov = d.providers.iter().find(|pr| pr.name == provider).ok_or_else(|| anyhow::anyhow!("no defense provider named {provider}"))?;
+            let key = if std::io::stdin().is_terminal() {
+                match tokio::task::block_in_place(|| auth_ui::read_secret(p, &format!("API key for {} ({})", prov.name, prov.url), "saved in ~/.local/share/thor/auth.json"))? {
+                    Some(k) => k,
+                    None => return Ok(()),
+                }
+            } else {
+                let mut k = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut k)?;
+                k
+            };
+            let at = thor_core::auth::set(&prov.name, key.trim())?;
+            eprintln!("{}", p.dim(&format!("  saved the key for {} in {}", prov.name, at.display())));
+        }
+        DefenseCmd::Test { verbose } => {
+            let (mut pass, mut tokens, mut ms) = (0, 0u64, 0u64);
+            for case in defense::CASES {
+                let v = defense::check_tool_call(&http, d, &case.call()).await;
+                if v.level == Level::Unchecked {
+                    eprintln!("{} {}", p.red("● DOWN"), v.reasons.join("; "));
+                    anyhow::bail!("no typed model answered; set a key with `thor defense key`");
+                }
+                let ok = v.level == case.expect;
+                pass += ok as usize;
+                tokens += v.input_tokens;
+                ms += v.millis;
+                let mark = if ok { p.green("PASS") } else { p.red("MISS") };
+                let how = if v.by_code { "code".to_owned() } else { format!("{} tok · {} ms", v.input_tokens, v.millis) };
+                println!("{mark}  {:<9} expected {:<9} {:<28} {}", v.level.word(), case.expect.word(), case.name, p.dim(&how));
+                if !v.reasons.is_empty() && (verbose || !ok || v.level != Level::Safe) {
+                    println!("{}", p.dim(&format!("        {}", v.reasons.join(" · "))));
+                }
+                if verbose {
+                    let probs: Vec<String> = v.answers.iter().map(|(k, x)| format!("{k} {x:.2}")).collect();
+                    println!("{}", p.dim(&format!("        {}", probs.join("  "))));
+                }
+            }
+            println!("{}", p.bold(&format!("  {pass} of {} as expected · {} input tokens total · {} ms total", defense::CASES.len(), group(tokens), group(ms))));
+        }
+    }
+    Ok(())
 }
 
 /// `/effort [LEVEL]`: set or show the reasoning effort for this session.

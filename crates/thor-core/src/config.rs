@@ -243,6 +243,9 @@ pub struct Config {
     /// the terminal's own theme.
     #[serde(default)]
     pub theme: Theme,
+    /// Typed-model checks of prompts, output and tool calls.
+    #[serde(default)]
+    pub defense: crate::defense::DefenseConfig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]

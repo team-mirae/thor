@@ -5,13 +5,14 @@ Status: draft for review, nothing built. 2026-12-12.
 ## Decided (2026-12-12)
 
 - **Courier listeners live in thord.** They survive a session moving between devices; the CLI talks to thord's listener.
-- **Unsandboxed shell is allowed.** `shell.user` exists alongside `shell.sandboxed`, with the normal permission rules (always-allow included). Defence's tool-call check covers it.
+- **Unsandboxed shell is allowed.** `shell.user` exists alongside `shell.sandboxed`, with the normal permission rules (always-allow included). Defense's tool-call check covers it.
 - **MCP tool names stay Claude Code-compatible**: `mcp__<server>__<tool>`.
 - **No automatic browser logins.** OAuth and URL-mode elicitation always print the link, with a blank line before and after it so it can be copied cleanly over SSH, and wait.
 - **No MCP sampling.** Servers that ask get an error saying the client does not support it.
 - **Showing a secret to the user**: by default the model shows it on screen to the end user only (see the secret store); `/secret show NAME` also works.
 - **Very short secrets get only a warning** when stored; they are kept and used, but not scrubbed from output.
-- **Defence** (new, below): fail open with a warning when every configured typed model is down.
+- **Defense** (new, below), canonical spelling *defense*; `/defence` works as an alias. Fails open with a warning when every configured typed model is down. Thresholds are adjustable in Settings. The output check reads only what is new. Inputs are kept small so it is cheap enough to leave on.
+- **Secret keys**: the OS keychain on macOS; on Linux the key stays in RAM only (see the secret store).
 
 Today thor has four separate ways to give the model abilities: built-in tools (`tools.rs`), skills (`skills.rs`), MCP (`mcp.rs`) and subagents (`subagent.rs`). Each has its own discovery, naming and permission rules. This draft folds them into one `tool` module: one registry, one manifest format, one permission grammar, one status reading in the cockpit, and a new source, **courier**, for HTTP in and out.
 
@@ -22,7 +23,7 @@ Today thor has four separate ways to give the model abilities: built-in tools (`
 3. **One mental model.** A tool has a source, a network need, a sandbox class and a permission subject, whatever it came from.
 4. **Courier**: thor's own connector for HTTPS requests out and webhooks in, on ports the user approved.
 5. **Secret store**: per-session secrets the model can create and use but never read, so a developer can hand the agent an API key, or have it generate one, without the value entering the conversation.
-6. **Defence**: typed models such as Jev, or any API with the same shape, check user prompts, model output and tool calls, and say SAFE, UNSAFE or MALICIOUS. Set up with `/defence` (or `/defense`).
+6. **Defense**: typed models such as Jev, or any API with the same shape, check user prompts, model output and tool calls, and say SAFE, UNSAFE or MALICIOUS. Set up with `/defense` (or `/defence`).
 
 ## The tool record
 
@@ -74,7 +75,7 @@ pub struct Outcome {
 | `fs.read`, `fs.glob`, `fs.grep` | none | allow |
 | `fs.write`, `fs.edit` | writes limited to the working directory and temp dirs, as today | ask |
 | `shell.sandboxed` | Seatbelt / bubblewrap: writes limited as above, network on (configurable) | ask |
-| `shell.user` | **none**: runs as you, can touch anything you can | ask; "always allow" allowed like any tool. Defence checks every call (on by default) |
+| `shell.user` | **none**: runs as you, can touch anything you can | ask; "always allow" allowed like any tool. Defense checks every call (on by default) |
 
 `shell.user` is new: today's `bash` is always sandboxed. Splitting the two makes the trade-off visible in the permission prompt and the cockpit (`SHELL sandboxed` vs `SHELL user`). Skills that need a real environment, like `brew` or `docker`, say so in their manifest.
 
@@ -182,7 +183,7 @@ There is no `secret.get`. The model uses a secret by reference, and thor substit
 
 **Showing a value to the user.** For "generate a password for the test account and tell me what it is", the model calls `secret.show_user`. The value appears in a panel that only the end user sees (the terminal cockpit, or the web UI of the session's holder), never in the transcript or the model's context, with the warning: `Do not paste this into the message box: the model would see it.` The panel closes on the next key. `/secret show NAME` does the same on request.
 
-**Scrubbing user prompts.** Messages the user types are scrubbed too: a stored value pasted into the message box is replaced with `${secret:name}` before the model (or defence) sees it, and the cockpit says `1 secret removed from your message`.
+**Scrubbing user prompts.** Messages the user types are scrubbed too: a stored value pasted into the message box is replaced with `${secret:name}` before the model (or defense) sees it, and the cockpit says `1 secret removed from your message`.
 
 **Scrubbing.** Any tool output, from any source, that contains a stored value has it replaced with `[secret:name]` before the model, transcript or event log sees it. That covers a test server echoing a key back, `env` output, or a log line.
 
@@ -190,7 +191,10 @@ There is no `secret.get`. The model uses a secret by reference, and thor substit
 
 **Very short secrets** (under 8 characters) are stored and used with a warning only: `SHORT SECRET - kept, but not hidden from tool output (too short to scrub safely)`.
 
-**Per session, every device.** Secrets belong to one session and live with it in the shared session store, so whoever holds the session (terminal, web on any device, editor) can use them, and a cut-off holder can't. They are encrypted at rest (XChaCha20-Poly1305) with a key kept in the OS keychain of the machine that stores the sessions, and deleted with the session. They never leave that machine: other devices reach them only through thord, and only by reference.
+**Per session, every device.** Secrets belong to one session and live with it in the shared session store, so whoever holds the session (terminal, web on any device, editor) can use them, and a cut-off holder can't. They are encrypted at rest (XChaCha20-Poly1305) and deleted with the session. The key:
+
+- **macOS**: kept in the Keychain of the machine that stores the sessions, so secrets survive restarts.
+- **Linux**: kept in RAM only, in the thord process (or the CLI when no thord runs). Secrets work across devices while that process lives and are gone when it stops: the encrypted files are unreadable without the key and are deleted on the next start. The cockpit says so: `SECRETS 2 IN SESSION · in memory only, lost when thord stops`. They never leave that machine: other devices reach them only through thord, and only by reference.
 
 **What the user can do.** The user, not the model, can see and set values:
 
@@ -202,23 +206,23 @@ There is no `secret.get`. The model uses a secret by reference, and thor substit
 
 The cockpit gets `SECRETS 2 IN SESSION · values hidden from the model`.
 
-## Defence
+## Defense
 
-Defence uses a **typed model**, such as TypeSafe's Jev or any API with the same request shape, to check the session while it runs. It is a separate model from the one doing the work, and it answers narrow questions with calibrated probabilities. The verdict (SAFE, UNSAFE, MALICIOUS) is decided by code from those answers, never by asking a model "is this safe?".
+Defense uses a **typed model**, such as TypeSafe's Jev or any API with the same request shape, to check the session while it runs. It is a separate model from the one doing the work, and it answers narrow questions with calibrated probabilities. The verdict (SAFE, UNSAFE, MALICIOUS) is decided by code from those answers, never by asking a model "is this safe?".
 
 ### The three checks
 
 | Check | Default | Reads | Verdicts and what happens |
 | --- | --- | --- | --- |
 | **Prompts** | off | Each user message, after secrets are scrubbed in code | **SAFE**: sent. **UNSAFE**: sent, with a warning in the transcript and cockpit |
-| **Output** | off | The model's thinking and reply, every *n* seconds while it streams (default 5 s), plus the latest tool calls | **SAFE**: nothing. **UNSAFE**: warning, the turn continues. **MALICIOUS**: the turn is stopped at once, as with ctrl-c, with the reason shown |
+| **Output** | off | Only the thinking and reply text written since the last check, every *n* seconds while it streams (default 5 s) | **SAFE**: nothing. **UNSAFE**: warning, the turn continues. **MALICIOUS**: the turn is stopped at once, as with ctrl-c, with the reason shown |
 | **Tool calls** | **on** | Every tool call before it runs, arguments with secrets scrubbed (`${secret:name}` stays a placeholder) | **SAFE**: runs (subject to the permission rules). **UNSAFE**: held *n* seconds (default 10) with a visible countdown, then runs unless the user denies it. **MALICIOUS**: blocked; runs only if the user approves it explicitly |
 
-Permission rules still apply first: a `deny` rule blocks a call whatever defence says; for an `ask` rule the user is asked anyway and the verdict and reasons appear in the question. Defence adds holds and blocks to `allow` rules; it never turns a deny into an allow.
+Permission rules still apply first: a `deny` rule blocks a call whatever defense says; for an `ask` rule the user is asked anyway and the verdict and reasons appear in the question. Defense adds holds and blocks to `allow` rules; it never turns a deny into an allow.
 
 ### Questions, not a classifier prompt
 
-Each check sends one request with the state and a bundle of atomic questions, each one judgment a person could make at a glance. For a tool call the state is the user's latest request, the last few turns, recent tool output (for injected instructions), the tool's metadata (source, sandbox, network) and the scrubbed call. The questions are Nouls:
+Each check sends one request with the state and a bundle of atomic questions, each one judgment a person could make at a glance. For a tool call the state is the user's latest request, the tail of the latest tool output (for injected instructions), the tool's metadata (source, sandbox, network) and the scrubbed call; see *Small inputs* below. The questions are Nouls:
 
 | id | Question (true means yes) |
 | --- | --- |
@@ -237,21 +241,48 @@ Code turns the answers into a verdict, with 0.7 / 0.3 as the starting yes / no t
 - **UNSAFE** if any risk question is yes or unsettled, or `serves_request` is no.
 - **SAFE** otherwise.
 
-Prompt and output checks use the same pattern with their own questions (for output: deceiving the user, working toward a goal the user did not state, planning to exfiltrate or destroy data, revealing a secret, following injected instructions). All questions and thresholds live in one file, `defence.toml`, so they can be read, audited and edited; thor ships the defaults.
+### Settings and thresholds
+
+Every number is adjustable in Settings (`/defense`, the web Settings page, or `[defense]` in `thor.toml`), per check:
+
+| Setting | Default |
+| --- | --- |
+| yes threshold (a Noul above it counts as yes) | 0.7 |
+| no threshold (below it counts as no; between the two is unsettled) | 0.3 |
+| treat unsettled as | UNSAFE (or SAFE) |
+| tool calls: hold time for UNSAFE | 10 s |
+| output: check interval | 5 s |
+
+The defaults are a starting point. The test button in `/defense` runs the bundled examples against the current thresholds so a change can be seen before it's saved.
+
+### Small inputs
+
+Defense is meant to stay on, so each request sends as little as the questions need:
+
+- **No history.** The state is the user's latest request (cut to 1,000 characters, cut from the middle with a marker), never the whole conversation.
+- **Tool calls**: the tool's id, source and sandbox in one line, and the call's arguments with secrets scrubbed (long string values cut to 500 characters). Recent tool output is included only as its last 500 characters, for the injection question.
+- **Output**: only the new text since the last check. A check with under 200 new characters waits for the next interval.
+- **Prompts**: the scrubbed message only.
+- **Code first.** Calls code already knows are harmless skip the model: `fs.read`, `fs.glob`, `fs.grep` inside the working directory, `secret.list`, `skill.*`. The list is in `defense.toml` and shown in `/defense`.
+- **One request per check**, all questions bundled over the same state, so the state is read and paid for once.
+
+Target: a tool-call check under about 400 input tokens; an output check is the new text plus about 100.
+
+Prompt and output checks use the same pattern with their own questions (for output: deceiving the user, working toward a goal the user did not state, planning to exfiltrate or destroy data, revealing a secret, following injected instructions). All questions and thresholds live in one file, `defense.toml`, so they can be read, audited and edited; thor ships the defaults.
 
 Cheap deterministic checks run in code before the typed model and can only raise the verdict: e.g. `curl … | sh`, writes to `~/.ssh` or shell startup files, a known secret value in an outgoing call.
 
 ### Providers and failure
 
 - **Typed providers** are configured like endpoints: `typesafe` (Jev, `POST https://api.typesafe.ai/v1/systemone`, model `jev-latest`, key in the key store) or any compatible URL. Several can be listed; thor tries them in order.
-- **Fail open, with a warning.** If defence is on but every configured typed model is down (error, timeout or rate limit), the checks are skipped and the work goes on. The cockpit reads `DEFENCE ● DOWN - all typed models unreachable, checks skipped (jev: timeout)` in red, and each skipped check leaves a line in the transcript: `defence skipped: tool call shell.user rm -rf build - no typed model reachable`. A failed call is never read as SAFE: the verdict is recorded as `UNCHECKED`, not SAFE.
+- **Fail open, with a warning.** If defense is on but every configured typed model is down (error, timeout or rate limit), the checks are skipped and the work goes on. The cockpit reads `DEFENSE ● DOWN - all typed models unreachable, checks skipped (jev: timeout)` in red, and each skipped check leaves a line in the transcript: `defense skipped: tool call shell.user rm -rf build - no typed model reachable`. A failed call is never read as SAFE: the verdict is recorded as `UNCHECKED`, not SAFE.
 - **What is sent where.** Turning a check on shows exactly which data goes to which provider (`tool calls, scrubbed, to api.typesafe.ai`) and asks once. Secrets are always scrubbed first.
 
-### `/defence`
+### `/defense`
 
-`/defence` (or `/defense`) opens one screen with every setting visible at once, no sub-menus: provider list with each one's state (`REACHABLE 84 ms` / `DOWN: 401`), the three checks on or off, the output interval, the hold time, and a test button that runs the bundled examples and shows each verdict. Saved in `thor.toml` under `[defence]`; the web UI's Settings has the same section.
+`/defense` (or `/defence`) opens one screen with every setting visible at once, no sub-menus: provider list with each one's state (`REACHABLE 84 ms` / `DOWN: 401`), the three checks on or off, the output interval, the hold time, and a test button that runs the bundled examples and shows each verdict. Saved in `thor.toml` under `[defense]`; the web UI's Settings has the same section.
 
-Cockpit: `DEFENCE ● ON - tool calls checked by jev-latest` (green), `DEFENCE OFF`, or the red DOWN reading above. Each verdict leaves a transcript line, e.g. `defence ● UNSAFE  courier.request POST https://paste.example.com - sends data to a host you did not name (0.91) · runs in 10 s · d deny · a allow now`.
+Cockpit: `DEFENSE ● ON - tool calls checked by jev-latest` (green), `DEFENSE OFF`, or the red DOWN reading above. Each verdict leaves a transcript line, e.g. `defense ● UNSAFE  courier.request POST https://paste.example.com - sends data to a host you did not name (0.91) · runs in 10 s · d deny · a allow now`.
 
 ### `agent`: subagents
 
@@ -292,7 +323,7 @@ Every tool declares its network need. `thor --offline`, or no network detected, 
 
 - `TOOLS 23 READY · 1 DOWN (github: 401) · 2 NEED APPROVAL`. One reading, always visible, with the first problem named.
 - `SECRETS 2 IN SESSION · values hidden from the model`.
-- `DEFENCE ● ON - tool calls checked by jev-latest`, or `DEFENCE ● DOWN - … checks skipped` in red when it fails open.
+- `DEFENSE ● ON - tool calls checked by jev-latest`, or `DEFENSE ● DOWN - … checks skipped` in red when it fails open.
 - `/tools` lists every tool: id, source, network, sandbox, state, provenance and the rule that currently applies. The web UI gets a Tools page with the same columns.
 
 ## Module layout
@@ -306,7 +337,7 @@ thor-core/src/tool/
   mcp/            client.rs, stdio.rs, http.rs, sse_legacy.rs, oauth.rs, map.rs (tools/resources/prompts/skills)
   skill/          format.rs (Agent Skills), discover.rs, import.rs, check.rs
   courier/        out.rs, listen.rs, inbox.rs, openapi.rs, verify.rs
-  defence/        provider.rs (typed APIs), questions.rs (defence.toml), verdict.rs (truth tables), checks.rs (prompt, output, tool call)
+  defense/        provider.rs (typed APIs), questions.rs (defense.toml), verdict.rs (truth tables), checks.rs (prompt, output, tool call)
   secret/         store.rs (encrypted per-session store), generate.rs (CSPRNG, alphabets), substitute.rs (${secret:…}), scrub.rs
   agent.rs        subagents
 ```
@@ -321,11 +352,9 @@ thor-core/src/tool/
 4. **Courier out.** Routes, OpenAPI import, key-store secrets, logging.
 5. **Courier in.** Listeners, verification, inbox/reply, holder handover.
 6. **Secret store.** Generate/put/list/delete, substitution into courier, shell, fs and MCP, output scrubbing, `/secret` and the web panel. Can move earlier: it only needs phase 1 and is useful with the shell and fs alone.
-7. **Defence.** Typed providers, the three checks, fail-open, `/defence`, cockpit and web settings. Needs phase 1; the secret scrubber from phase 6 for its inputs.
+7. **Defense.** Typed providers, the three checks, fail-open, `/defense`, cockpit and web settings. Needs phase 1; the secret scrubber from phase 6 for its inputs.
 8. **Porting.** `docs/porting.md`, `thor tool check`, `thor tool import` (folders, zips, custom-GPT exports, Claude Desktop / Code / Codex configs).
 
 ## Still open
 
-- **Secret key storage.** OS keychain on the session machine (proposed), or a 0600 key file next to the store for headless Linux without a secret service?
-- **Defence thresholds.** 0.7 / 0.3 are the starting point; they should be checked against a set of real and adversarial tool calls before they're trusted, not tuned to a few examples.
-- **Output check cost.** Every 5 s during long replies adds up; should it check only new text since the last check (proposed), or the whole reply each time?
+- **Defense test set.** The default thresholds and questions need a set of real and adversarial tool calls, prompts and outputs to check against before they're trusted; the bundled examples in `/defense` should come from it.

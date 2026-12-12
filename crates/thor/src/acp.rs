@@ -5,14 +5,22 @@
 //! protocol messages only; logs go to stderr.
 //!
 //! Supported: `initialize`, `authenticate` (no-op, no methods advertised),
-//! `session/new`, `session/prompt`, and the `session/cancel` notification.
+//! `session/new`, `session/load`, `session/prompt`, and the `session/cancel`
+//! notification.
+//!
+//! Sessions live in the store shared with `thor` and `thord`
+//! (`thor_core::store`): `session/new` saves one there, every event of a
+//! prompt turn is appended to its log, and `session/load` opens any session
+//! in the store (started in the terminal, the web UI or an editor) and
+//! replays it as `session/update` notifications. A prompt on a session that
+//! another interface is running is refused with a JSON-RPC error.
 //! The agent sends `session/update` notifications and asks the client
 //! `session/request_permission`. Sessions run concurrently: each prompt runs
 //! in its own task, and client responses are routed back by id.
 //!
 //! MCP: each session starts its own servers: those in `session/new`
 //! `mcpServers` (stdio, and `http` as advertised) plus the configured ones
-//! (operator, `~/.config/thor/mcp.json`, and a trusted `<cwd>/.mcp.json`;
+//! (`thor.toml`, `~/.config/thor/mcp.json`, and a trusted `<cwd>/.mcp.json`;
 //! an untrusted project file is skipped, as there is no terminal to ask on).
 //! The `session/new` reply waits until they have started or failed.
 
@@ -29,6 +37,7 @@ use thor_core::events::{Decision, EventKind, StopReason};
 use thor_core::mcp::{self, McpClients, ServerConfig, ServerEntry};
 use thor_core::permissions::Rules;
 use thor_core::reqwest;
+use thor_core::store::{Interface, Meta, Recorder, Saved, State, Store};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -49,40 +58,57 @@ pub type McpConfig = Arc<dyn Fn(&Path) -> mcp::Loaded + Send + Sync>;
 pub async fn serve(cfg: Config, endpoint: Option<String>) -> anyhow::Result<()> {
     let ep = cfg.pick(endpoint.as_deref())?.clone();
     let rules = Rules::load_user()?;
-    eprintln!("thor acp: endpoint {} (model {})", ep.name, ep.model());
-    let operator = cfg.mcp_servers.clone();
-    let mcp_config: McpConfig = Arc::new(move |cwd| mcp::load(&operator, Some(cwd), &mcp::Trust::load_user()));
-    serve_io(tokio::io::stdin(), tokio::io::stdout(), thor_core::http_client(), ep, rules, mcp_config, cfg.compaction).await
+    let store = Store::open_default()?;
+    eprintln!("thor acp: endpoint {} (model {}) · sessions {}", ep.name, ep.model(), store.dir().display());
+    let configured = cfg.mcp_servers.clone();
+    let mcp_config: McpConfig = Arc::new(move |cwd| mcp::load(&configured, Some(cwd), &mcp::Trust::load_user()));
+    let setup = Setup {
+        http: thor_core::http_client(),
+        endpoint: ep,
+        endpoints: cfg.endpoints.clone(),
+        rules,
+        mcp_config,
+        compaction: cfg.compaction,
+        store,
+    };
+    serve_io(tokio::io::stdin(), tokio::io::stdout(), setup).await
+}
+
+/// Everything a server needs besides its transport.
+pub struct Setup {
+    pub http: reqwest::Client,
+    /// Endpoint for new sessions.
+    pub endpoint: Endpoint,
+    /// Every configured endpoint, so a loaded session keeps its own.
+    pub endpoints: Vec<Endpoint>,
+    pub rules: Rules,
+    pub mcp_config: McpConfig,
+    pub compaction: Compaction,
+    pub store: Store,
 }
 
 /// Speak ACP over any reader/writer pair. Returns when `reader` reaches EOF;
 /// prompts still running then are stopped.
-pub async fn serve_io<R, W>(
-    reader: R,
-    writer: W,
-    http: reqwest::Client,
-    endpoint: Endpoint,
-    rules: Rules,
-    mcp_config: McpConfig,
-    compaction: Compaction,
-) -> anyhow::Result<()>
+pub async fn serve_io<R, W>(reader: R, writer: W, setup: Setup) -> anyhow::Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let (tx, rx) = mpsc::unbounded_channel();
     let writer_task = tokio::spawn(write_loop(writer, rx));
+    let Setup { http, endpoint, endpoints, rules, mcp_config, compaction, store } = setup;
     let server = Arc::new(Server {
         out: tx,
         http,
         endpoint,
+        endpoints,
         rules,
         mcp_config,
         compaction,
+        store,
         pending: Mutex::default(),
         next_id: AtomicU64::new(0),
         sessions: Mutex::default(),
-        next_session: AtomicU64::new(1),
     });
     let mut turns = JoinSet::new();
     let mut lines = BufReader::new(reader).lines();
@@ -181,7 +207,7 @@ fn initialize_result() -> Value {
     json!({
         "protocolVersion": PROTOCOL_VERSION,
         "agentCapabilities": {
-            "loadSession": false,
+            "loadSession": true,
             "promptCapabilities": {"image": false, "audio": false, "embeddedContext": false},
             "mcpCapabilities": {"http": true, "sse": false},
         },
@@ -338,20 +364,42 @@ struct Server {
     out: mpsc::UnboundedSender<Value>,
     http: reqwest::Client,
     endpoint: Endpoint,
+    endpoints: Vec<Endpoint>,
     rules: Rules,
     mcp_config: McpConfig,
     compaction: Compaction,
+    store: Store,
     /// Our requests to the client awaiting a reply, by JSON-RPC id.
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, Value>>>>,
     next_id: AtomicU64,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
-    next_session: AtomicU64,
 }
 
 struct Session {
     agent: Arc<tokio::sync::Mutex<Agent>>,
     /// Set while a prompt runs; firing it stops the turn.
     cancel: Mutex<Option<oneshot::Sender<()>>>,
+    /// The session's metadata as saved in the store.
+    meta: Mutex<Meta>,
+    /// Appends the session's events to its log in the store.
+    rec: Mutex<Recorder>,
+}
+
+impl Session {
+    fn record(&self, ev: EventKind) {
+        if let Err(e) = lock(&self.rec).record(ev) {
+            eprintln!("thor acp: could not save an event: {e}");
+        }
+    }
+
+    /// Save the metadata (updated from the agent) and history.
+    fn save(&self, store: &Store, agent: &Agent) {
+        let mut meta = lock(&self.meta);
+        meta.update_from(agent);
+        if let Err(e) = store.save(&Saved { session: meta.clone(), history: agent.history.clone() }) {
+            eprintln!("thor acp: could not save session {}: {e}", meta.id);
+        }
+    }
 }
 
 impl Server {
@@ -404,19 +452,22 @@ impl Server {
                     // Starting servers can take a while; reply from a task.
                     let server = self.clone();
                     turns.spawn(async move {
-                        let opts = mcp::StartOptions::new(server.http.clone(), Some(cwd.clone()));
-                        let clients = McpClients::start(servers, &opts).await;
-                        for s in clients.status() {
-                            match &s.error {
-                                None => eprintln!("thor acp: mcp {} · {} tools", s.name, s.tools.len()),
-                                Some(e) => eprintln!("thor acp: mcp {} · error: {e}", s.name),
-                            }
-                        }
-                        for w in &clients.warnings {
-                            eprintln!("thor acp: mcp: {w}");
-                        }
-                        let result = server.add_session(cwd, Some(Arc::new(clients)));
+                        let mcp = server.start_servers(cwd.clone(), servers).await;
+                        let result = server.add_session(cwd, mcp);
                         server.send(response(id, Ok(result)));
+                    });
+                    return;
+                }
+                Err(e) => Err(e),
+            },
+            "session/load" => match self.prepare_session(params).and_then(|(cwd, servers)| Ok((self.saved(params)?, cwd, servers))) {
+                Ok((saved, cwd, servers)) => {
+                    // Starting servers can take a while; reply from a task.
+                    let server = self.clone();
+                    turns.spawn(async move {
+                        let mcp = server.start_servers(cwd.clone(), servers).await;
+                        let result = server.load_session(saved, cwd, mcp);
+                        server.send(response(id, result));
                     });
                     return;
                 }
@@ -452,15 +503,90 @@ impl Server {
         Ok((cwd, loaded.entries))
     }
 
-    fn add_session(&self, cwd: PathBuf, mcp: Option<Arc<McpClients>>) -> Value {
-        let id = format!("sess_{}", self.next_session.fetch_add(1, Ordering::Relaxed));
-        let mut agent = Agent::new(self.http.clone(), self.endpoint.clone(), cwd, self.rules.clone());
-        agent.session_id = id.clone();
+    /// Start MCP servers for a session; None if there are none.
+    async fn start_servers(&self, cwd: PathBuf, servers: Vec<ServerEntry>) -> Option<Arc<McpClients>> {
+        if servers.is_empty() {
+            return None;
+        }
+        let opts = mcp::StartOptions::new(self.http.clone(), Some(cwd));
+        let clients = McpClients::start(servers, &opts).await;
+        for s in clients.status() {
+            match &s.error {
+                None => eprintln!("thor acp: mcp {} · {} tools", s.name, s.tools.len()),
+                Some(e) => eprintln!("thor acp: mcp {} · error: {e}", s.name),
+            }
+        }
+        for w in &clients.warnings {
+            eprintln!("thor acp: mcp: {w}");
+        }
+        Some(Arc::new(clients))
+    }
+
+    fn new_agent(&self, endpoint: Endpoint, cwd: PathBuf, mcp: Option<Arc<McpClients>>) -> Agent {
+        let mut agent = Agent::new(self.http.clone(), endpoint, cwd, self.rules.clone());
         agent.mcp = mcp;
         agent.compaction = self.compaction;
-        let session = Session { agent: Arc::new(tokio::sync::Mutex::new(agent)), cancel: Mutex::new(None) };
+        agent
+    }
+
+    /// A new session, saved to the shared store.
+    fn add_session(&self, cwd: PathBuf, mcp: Option<Arc<McpClients>>) -> Value {
+        let id = self.store.new_id();
+        let mut agent = self.new_agent(self.endpoint.clone(), cwd, mcp);
+        agent.session_id = id.clone();
+        let meta = Meta::new(&id, &agent.endpoint.name, agent.endpoint.model(), &agent.cwd, Interface::Acp);
+        let session = Session {
+            cancel: Mutex::new(None),
+            meta: Mutex::new(meta),
+            rec: Mutex::new(Recorder::open(&self.store, &id)),
+            agent: Arc::new(tokio::sync::Mutex::new(agent)),
+        };
+        if let Ok(agent) = session.agent.try_lock() {
+            session.save(&self.store, &agent);
+        }
         lock(&self.sessions).insert(id.clone(), Arc::new(session));
         json!({"sessionId": id})
+    }
+
+    /// The stored session `session/load` asks for.
+    fn saved(&self, params: &Value) -> Result<Saved, RpcError> {
+        let sid = params["sessionId"].as_str().ok_or_else(|| RpcError::invalid_params("sessionId is required"))?;
+        self.store.load(sid).map_err(|e| RpcError::invalid_params(format!("cannot load session {sid}: {e}")))
+    }
+
+    /// Open a stored session and replay it to the client. A session started
+    /// elsewhere keeps its endpoint if it is configured here.
+    fn load_session(&self, saved: Saved, cwd: PathBuf, mcp: Option<Arc<McpClients>>) -> Result<Value, RpcError> {
+        let sid = saved.session.id.clone();
+        let endpoint = self
+            .endpoints
+            .iter()
+            .find(|e| e.name == saved.session.endpoint)
+            .cloned()
+            .unwrap_or_else(|| self.endpoint.clone());
+        let mut agent = self.new_agent(endpoint, cwd.clone(), mcp);
+        saved.restore_into(&mut agent);
+        let session = Session {
+            cancel: Mutex::new(None),
+            meta: Mutex::new(saved.session.clone()),
+            rec: Mutex::new(Recorder::open(&self.store, &sid)),
+            agent: Arc::new(tokio::sync::Mutex::new(agent)),
+        };
+        let replaced = lock(&self.sessions).insert(sid.clone(), Arc::new(session));
+        if let Some(old) = replaced {
+            // Loaded again while a prompt ran: stop it.
+            if let Some(tx) = lock(&old.cancel).take() {
+                let _ = tx.send(());
+            }
+        }
+        let events: Vec<EventKind> = match self.store.read_events(&sid) {
+            evs if evs.is_empty() => thor_core::store::events_from_history(&saved.history),
+            evs => evs.into_iter().map(|e| e.kind).collect(),
+        };
+        for update in replay_updates(events, &cwd) {
+            self.notify_update(&sid, update);
+        }
+        Ok(json!({}))
     }
 
     fn session(&self, params: &Value) -> Result<(String, Arc<Session>), RpcError> {
@@ -481,18 +607,39 @@ impl Server {
             .clone()
             .try_lock_owned()
             .map_err(|_| RpcError::new(INVALID_REQUEST, "a prompt is already running in this session"))?;
+        // Another interface (thor in a terminal, the web UI) may be running it.
+        let turn_lock = self.store.lock(&sid, Interface::Acp).map_err(|e| RpcError::new(INVALID_REQUEST, e.to_string()))?;
         // Installed before the task starts, so a cancel that follows at once is not lost.
         let (cancel_tx, cancel_rx) = oneshot::channel();
         *lock(&session.cancel) = Some(cancel_tx);
         let server = self.clone();
         turns.spawn(async move {
+            let _turn_lock = turn_lock;
+            {
+                // Continue from whatever another interface saved since.
+                let mut rec = lock(&session.rec);
+                let mut meta = lock(&session.meta);
+                thor_core::store::sync_before_turn(&server.store, &mut agent, &mut rec, &mut meta);
+                meta.state = State::Running;
+                meta.interface = Interface::Acp;
+            }
+            session.save(&server.store, &agent);
             let cwd = agent.cwd.clone();
-            let mut host = AcpHost::new(server.clone(), sid, cwd);
+            let mut host = AcpHost::new(server.clone(), session.clone(), sid, cwd);
             let result = run_turn(&mut agent, &text, &mut host, cancel_rx).await;
+            let state = match &result {
+                Ok(stop) => {
+                    session.record(EventKind::TurnDone { stop_reason: *stop });
+                    if *stop == StopReason::Stopped { State::Stopped } else { State::Idle }
+                }
+                Err(_) => State::Error,
+            };
+            lock(&session.meta).state = state;
+            session.save(&server.store, &agent);
             // Clear while the agent is still locked, so a newer prompt's sender is never taken.
             lock(&session.cancel).take();
             drop(agent);
-            server.send(response(id, result));
+            server.send(response(id, result.map(|stop| json!({"stopReason": stop_reason(stop)}))));
         });
         Ok(())
     }
@@ -557,7 +704,7 @@ async fn run_turn(
     text: &str,
     host: &mut AcpHost,
     cancel: oneshot::Receiver<()>,
-) -> Result<Value, RpcError> {
+) -> Result<StopReason, RpcError> {
     let outcome = tokio::select! {
         biased;
         Ok(()) = cancel => None,
@@ -575,14 +722,12 @@ async fn run_turn(
             StopReason::Stopped
         }
     };
-    Ok(json!({"stopReason": stop_reason(stop)}))
+    Ok(stop)
 }
 
-/// Turns agent events into `session/update` notifications and permission
-/// asks into `session/request_permission` requests.
-struct AcpHost {
-    server: Arc<Server>,
-    session_id: String,
+/// Turns thor events into ACP `session/update` payloads, live or replayed.
+#[derive(Default)]
+struct Updates {
     cwd: PathBuf,
     /// Tool calls started and not yet finished.
     open: Vec<String>,
@@ -592,21 +737,14 @@ struct AcpHost {
     tasks: HashMap<String, String>,
 }
 
-impl AcpHost {
-    fn new(server: Arc<Server>, session_id: String, cwd: PathBuf) -> Self {
-        Self { server, session_id, cwd, open: Vec::new(), asks: HashMap::new(), tasks: HashMap::new() }
+impl Updates {
+    fn new(cwd: PathBuf) -> Self {
+        Self { cwd, ..Default::default() }
     }
 
-    fn fail_open_calls(&mut self, why: &str) {
-        for call_id in std::mem::take(&mut self.open) {
-            self.server.notify_update(&self.session_id, tool_call_finished(&call_id, false, why));
-        }
-    }
-}
-
-impl Host for AcpHost {
-    fn emit(&mut self, ev: EventKind) {
-        let update = match ev {
+    /// The update for one event, if it has one. `session_id` labels log lines.
+    fn update(&mut self, session_id: &str, ev: EventKind) -> Option<Value> {
+        Some(match ev {
             EventKind::TextDelta { text } => text_chunk(&text),
             EventKind::ToolCall { call_id, tool, summary, input } => {
                 if tool == thor_core::subagent::TOOL {
@@ -621,11 +759,11 @@ impl Host for AcpHost {
             }
             EventKind::PermissionRequest { request_id, call_id, .. } => {
                 self.asks.insert(request_id, call_id);
-                return;
+                return None;
             }
             EventKind::Error { message } => {
-                eprintln!("thor acp: {}: {message}", self.session_id);
-                return;
+                eprintln!("thor acp: {session_id}: {message}");
+                return None;
             }
             EventKind::Compacted { before_tokens, after_messages, strategy } => {
                 text_chunk(&compacted_note(before_tokens, after_messages, &strategy))
@@ -645,18 +783,86 @@ impl Host for AcpHost {
                     tool_call_finished(&id, ok, &output)
                 }
                 EventKind::Error { message } => {
-                    eprintln!("thor acp: {}: subagent {task}: {message}", self.session_id);
-                    return;
+                    eprintln!("thor acp: {session_id}: subagent {task}: {message}");
+                    return None;
                 }
-                _ => return,
+                _ => return None,
             },
-            _ => return,
-        };
-        self.server.notify_update(&self.session_id, update);
+            _ => return None,
+        })
+    }
+
+    /// Finish every open tool call as failed.
+    fn fail_open_calls(&mut self, why: &str) -> Vec<Value> {
+        std::mem::take(&mut self.open).iter().map(|c| tool_call_finished(c, false, why)).collect()
+    }
+}
+
+/// A stored session's events as the updates that replay it for
+/// `session/load`: the user's messages as `user_message_chunk`, the agent's
+/// text (consecutive deltas joined) as `agent_message_chunk`, and tool calls
+/// with their results. Tool calls a stopped turn left open are failed.
+fn replay_updates(events: Vec<EventKind>, cwd: &Path) -> Vec<Value> {
+    let mut u = Updates::new(cwd.to_path_buf());
+    let mut out = Vec::new();
+    let mut text = String::new();
+    let flush = |text: &mut String, out: &mut Vec<Value>| {
+        if !text.is_empty() {
+            out.push(text_chunk(&std::mem::take(text)));
+        }
+    };
+    for ev in events {
+        match ev {
+            EventKind::TextDelta { text: t } => text.push_str(&t),
+            EventKind::UserMessage { text: t } => {
+                flush(&mut text, &mut out);
+                out.extend(u.fail_open_calls("Stopped."));
+                out.push(json!({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": t}}));
+            }
+            EventKind::Error { .. } => {}
+            ev => {
+                flush(&mut text, &mut out);
+                out.extend(u.update("replay", ev));
+            }
+        }
+    }
+    flush(&mut text, &mut out);
+    out.extend(u.fail_open_calls("Stopped."));
+    out
+}
+
+/// Turns agent events into `session/update` notifications and permission
+/// asks into `session/request_permission` requests, and appends every event
+/// to the session's log in the store.
+struct AcpHost {
+    server: Arc<Server>,
+    session: Arc<Session>,
+    session_id: String,
+    updates: Updates,
+}
+
+impl AcpHost {
+    fn new(server: Arc<Server>, session: Arc<Session>, session_id: String, cwd: PathBuf) -> Self {
+        Self { server, session, session_id, updates: Updates::new(cwd) }
+    }
+
+    fn fail_open_calls(&mut self, why: &str) {
+        for u in self.updates.fail_open_calls(why) {
+            self.server.notify_update(&self.session_id, u);
+        }
+    }
+}
+
+impl Host for AcpHost {
+    fn emit(&mut self, ev: EventKind) {
+        self.session.record(ev.clone());
+        if let Some(update) = self.updates.update(&self.session_id, ev) {
+            self.server.notify_update(&self.session_id, update);
+        }
     }
 
     fn ask(&mut self, ask: Ask) -> BoxFuture<'_, Decision> {
-        let call_id = self.asks.remove(&ask.request_id).unwrap_or_else(|| ask.request_id.clone());
+        let call_id = self.updates.asks.remove(&ask.request_id).unwrap_or_else(|| ask.request_id.clone());
         let params = permission_params(&self.session_id, &call_id, &ask);
         Box::pin(async move {
             match self.server.call_client("session/request_permission", params).await {
@@ -710,10 +916,10 @@ mod tests {
     }
 
     #[test]
-    fn initialize_advertises_no_load_or_auth() {
+    fn initialize_advertises_load_and_no_auth() {
         let r = initialize_result();
         assert_eq!(r["protocolVersion"], 1);
-        assert_eq!(r["agentCapabilities"]["loadSession"], false);
+        assert_eq!(r["agentCapabilities"]["loadSession"], true);
         assert_eq!(r["authMethods"], json!([]));
         assert_eq!(r["agentInfo"]["name"], "thor");
     }
@@ -862,6 +1068,8 @@ mod tests {
         lines: Lines<BufReader<ReadHalf<DuplexStream>>>,
         w: WriteHalf<DuplexStream>,
         server: tokio::task::JoinHandle<anyhow::Result<()>>,
+        /// The session store, in a temp directory of its own.
+        store: Store,
     }
 
     impl Client {
@@ -885,9 +1093,26 @@ mod tests {
             let (sr, sw) = tokio::io::split(theirs);
             // No configured MCP servers: tests must not start the developer's own.
             let none: McpConfig = Arc::new(|_: &Path| mcp::Loaded::default());
-            let server = tokio::spawn(serve_io(sr, sw, thor_core::http_client(), ep, rules, none, Compaction::default()));
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "thor-acp-store-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::SeqCst)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let store = Store::open(&dir).unwrap();
+            let setup = Setup {
+                http: thor_core::http_client(),
+                endpoints: vec![ep.clone()],
+                endpoint: ep,
+                rules,
+                mcp_config: none,
+                compaction: Compaction::default(),
+                store: store.clone(),
+            };
+            let server = tokio::spawn(serve_io(sr, sw, setup));
             let (cr, cw) = tokio::io::split(ours);
-            Self { lines: BufReader::new(cr).lines(), w: cw, server }
+            Self { lines: BufReader::new(cr).lines(), w: cw, server, store }
         }
 
         async fn send(&mut self, v: Value) {
@@ -937,6 +1162,7 @@ mod tests {
             // The server closes its side once stdin ends.
             while let Ok(Some(_)) = self.lines.next_line().await {}
             self.server.await.unwrap().unwrap();
+            let _ = std::fs::remove_dir_all(self.store.dir());
         }
     }
 
@@ -997,7 +1223,107 @@ mod tests {
             .collect();
         assert_eq!(text, "done");
 
+        // The session is in the shared store, with the turn's events.
+        let saved = c.store.load(&sid).unwrap();
+        assert_eq!(saved.session.interface, Interface::Acp);
+        assert_eq!(saved.session.state, State::Idle);
+        assert_eq!(saved.session.title, "say hi");
+        let kinds: Vec<EventKind> = c.store.read_events(&sid).into_iter().map(|e| e.kind).collect();
+        assert!(matches!(&kinds[0], EventKind::UserMessage { text } if text == "say hi"), "{kinds:?}");
+        for want in ["tool_call", "permission_request", "permission_decision", "tool_result", "text_delta", "usage"] {
+            assert!(
+                kinds.iter().any(|k| serde_json::to_value(k).unwrap()["type"] == want),
+                "no {want} in {kinds:?}"
+            );
+        }
+        assert!(matches!(kinds.last(), Some(EventKind::TurnDone { stop_reason: StopReason::EndTurn })));
+
         c.finish().await;
+    }
+
+    #[tokio::test]
+    async fn loads_a_session_from_the_store() {
+        let mut c = Client::start().await;
+        // A session the terminal ran, written straight to the store.
+        let cwd = std::env::temp_dir().canonicalize().unwrap();
+        let id = c.store.new_id();
+        let mut meta = Meta::new(&id, "fake", "fake-model", &cwd, Interface::Cli);
+        meta.title = "earlier".into();
+        let history = vec![
+            thor_core::provider::Message::user_text("earlier question"),
+            thor_core::provider::Message {
+                role: thor_core::provider::Role::Assistant,
+                content: vec![thor_core::provider::Block::Text { text: "earlier answer".into() }],
+            },
+        ];
+        let mut r = Recorder::open(&c.store, &id);
+        for k in thor_core::store::events_from_history(&history) {
+            r.record(k).unwrap();
+        }
+        c.store.save(&Saved { session: meta, history }).unwrap();
+
+        c.send(json!({"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":"nope","cwd":cwd,"mcpServers":[]}}))
+            .await;
+        assert_eq!(c.recv().await["error"]["code"], INVALID_PARAMS);
+
+        c.send(json!({"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":id,"cwd":cwd,"mcpServers":[]}}))
+            .await;
+        let (before, done) = c.recv_until(|m| m["id"] == 2).await;
+        assert_eq!(done["result"], json!({}), "{done}");
+        let user = updates(&before, "user_message_chunk");
+        assert_eq!(user.len(), 1);
+        assert_eq!(user[0]["content"]["text"], "earlier question");
+        let agent = updates(&before, "agent_message_chunk");
+        assert_eq!(agent.len(), 1);
+        assert_eq!(agent[0]["content"]["text"], "earlier answer");
+        assert!(before.iter().all(|m| m["params"]["sessionId"] == id.as_str()));
+
+        // Prompts continue it, appending to the same log.
+        c.prompt(3, &id, "and more").await;
+        let (_, ask) = c.recv_until(is_permission_request).await;
+        c.send(json!({"jsonrpc":"2.0","id":ask["id"],"result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}))
+            .await;
+        let (_, done) = c.recv_until(|m| m["id"] == 3).await;
+        assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+        let saved = c.store.load(&id).unwrap();
+        assert_eq!(saved.session.interface, Interface::Acp);
+        assert_eq!(saved.history[0], thor_core::provider::Message::user_text("earlier question"));
+        let evs = c.store.read_events(&id);
+        assert!(evs.windows(2).all(|w| w[1].seq == w[0].seq + 1));
+        assert!(evs.iter().any(|e| matches!(&e.kind, EventKind::UserMessage { text } if text == "and more")));
+
+        // While another process holds the session's turn lock, prompts are refused.
+        let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let holder = thor_core::store::Holder { pid: other.id(), interface: Interface::Cli };
+        std::fs::write(c.store.dir().join(format!("{id}.lock")), serde_json::to_vec(&holder).unwrap()).unwrap();
+        c.prompt(4, &id, "blocked").await;
+        let (_, busy) = c.recv_until(|m| m["id"] == 4).await;
+        assert_eq!(busy["error"]["code"], INVALID_REQUEST);
+        assert_eq!(busy["error"]["message"], format!("session {id} is running in thor (pid {})", other.id()));
+        other.kill().unwrap();
+        other.wait().unwrap();
+
+        c.finish().await;
+    }
+
+    #[test]
+    fn replays_tool_calls_and_joins_text() {
+        let events = vec![
+            EventKind::UserMessage { text: "q".into() },
+            EventKind::TextDelta { text: "a".into() },
+            EventKind::TextDelta { text: "b".into() },
+            EventKind::ToolCall { call_id: "c1".into(), tool: "read".into(), summary: "x.rs".into(), input: json!({"path":"x.rs"}) },
+            EventKind::ToolResult { call_id: "c1".into(), ok: true, summary: "ok".into(), output: "fn x".into() },
+            EventKind::ToolCall { call_id: "c2".into(), tool: "bash".into(), summary: "ls".into(), input: json!({}) },
+            EventKind::TurnDone { stop_reason: StopReason::Stopped },
+        ];
+        let u = replay_updates(events, Path::new("/w"));
+        let kinds: Vec<&str> = u.iter().map(|v| v["sessionUpdate"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["user_message_chunk", "agent_message_chunk", "tool_call", "tool_call_update", "tool_call", "tool_call_update"]);
+        assert_eq!(u[1]["content"]["text"], "ab");
+        assert_eq!(u[2]["locations"][0]["path"], "/w/x.rs");
+        assert_eq!(u[5]["toolCallId"], "c2");
+        assert_eq!(u[5]["status"], "failed");
     }
 
     #[test]

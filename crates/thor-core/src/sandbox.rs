@@ -2,7 +2,7 @@
 //!
 //! Commands may read anything and use the network, but may only write inside the
 //! session's working directory, the temp directories and any extra paths the
-//! operator lists. Backends are swappable: Seatbelt (`sandbox-exec`) on macOS,
+//! config lists. Backends are swappable: Seatbelt (`sandbox-exec`) on macOS,
 //! bubblewrap (`bwrap`) on Linux, or none.
 
 use serde::Deserialize;

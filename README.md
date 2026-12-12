@@ -13,20 +13,23 @@ A provider-agnostic agent harness for the command line, from Mirae Research.
 
 ## What it will be
 
-thor runs an agent against any model provider you configure. It has two entry points:
+thor runs an agent against any model provider you configure. It is single-user: one person, several interfaces, one config and one session store.
 
 | Command | What it will do |
 | --- | --- |
 | `thor "prompt"` | Run the agent inline in your terminal. |
-| `thord serve` | Start a daemon that serves the agent on an address the operator chooses: localhost, a subspace domain, or the public internet. |
+| `thord serve` | Start a daemon that serves the same agent and sessions over an HTTP API and a web UI, on an address you choose. |
+| `thor acp` | Speak the Agent Client Protocol on stdin/stdout, for editors. |
+
+Every interface reads one config file, `thor.toml`, and saves sessions to one store, `~/.local/share/thor/sessions` (or `$XDG_DATA_HOME/thor/sessions`). A session started in the terminal shows its full feed in the web UI and can be loaded in an editor, and the other way round; `thor sessions` lists them all with the interface that last ran each. While one interface runs a turn on a session, the others refuse to start one and say where it is running. Keys (`auth.json`), permission rules (`permissions.toml`) and MCP servers and trust are shared files too.
 
 ## Planned design
 
 - **Any provider.** Any OpenAI- or Anthropic-compatible endpoint, including proxies, can be defined in config with its base URL, key and models.
 - **Anthropic by API key only.** No Claude.ai login, no subscription OAuth, and no wrapping of Claude Code.
 - **Keys are set inside thor.** `thor auth` (or `/auth` in a session) opens an arrow-key list of endpoints and a masked field to paste the key. Keys are saved per endpoint in `~/.local/share/thor/auth.json` (mode 0600). The endpoint's environment variable, such as `ANTHROPIC_API_KEY`, still wins when it is set. For scripts: `thor auth set NAME < keyfile`, `thor auth list` and `thor auth logout NAME`.
-- **Per-user base URL.** On a thord server, each end user can set their own base URL for a provider in their account settings, separate from the operator's server config.
-- **Auth is the operator's.** thord ships one auth module: a stub that allows every request. Operators who need real auth fill it in.
+- **One user, one config.** Endpoints, base URLs and models live in your `thor.toml` and apply to every interface. There are no per-user accounts.
+- **Auth is a stub.** thord ships one auth module that allows every request, which is fine on loopback. Fill it in before exposing thord beyond your machine.
 - **Startup self-test.** When thord starts, it probes itself without valid credentials and warns if anything looks off, such as an unauthenticated request getting through. The checks are fixed rules in code. No model decides.
 - **Claude Code-compatible extensibility.** Existing project setups work as they are:
   - *Instructions:* `AGENTS.md` (or else `CLAUDE.md`) from the working directory up to the git root, plus `~/.config/thor/AGENTS.md`, go into the system prompt, capped at 32 KB.
@@ -36,7 +39,7 @@ thor runs an agent against any model provider you configure. It has two entry po
 
 ## Setting up a provider
 
-Run `thor setup` (or `/setup` in a session). Pick a provider, confirm the URL, paste the key, and pick a model from the list the endpoint returns. It writes the endpoint into your config file, `$THOR_CONFIG` or else `~/.config/thor/thord.toml`, and keeps any comments already in it.
+Run `thor setup` (or `/setup` in a session). Pick a provider, confirm the URL, paste the key, and pick a model from the list the endpoint returns. It writes the endpoint into your config file, `$THOR_CONFIG` or else `~/.config/thor/thor.toml`, and keeps any comments already in it. An older `~/.config/thor/thord.toml` is renamed to `thor.toml` the first time thor, thord or `thor acp` starts; `/etc/thor/thord.toml` is still read as a last resort.
 
 Inside a session, `/providers` lists your endpoints with their model and key status; pick one to switch, or pick **+ add a provider…** to run the same setup. `/models` lists the current endpoint's models; the one you pick is used for the rest of the session, and you can also save it as the endpoint's default. `/providers NAME` and `/models ID` switch directly.
 
@@ -55,7 +58,7 @@ thor endpoints remove ollama
 thor models anthropic                   # list the endpoint's models
 ```
 
-An endpoint looks like this in `thord.toml`:
+An endpoint looks like this in `thor.toml`:
 
 ```toml
 default_endpoint = "anthropic"
@@ -78,7 +81,7 @@ api_key_env = "ANTHROPIC_API_KEY"
 
 - Type `/` for the command menu: `/providers`, `/models`, `/effort LEVEL`, `/fast on|off`, `/auth`, `/setup`, `/update`, `/compact`, `/clear`, `/status`, `/help`, `/quit`.
 - **ctrl-c** aborts the model's turn and never quits thor. **ctrl-d** or `/quit` leaves.
-- The UI paints the terminal's background ink (#15171A) and text paper (#F6F5F2), and gives the terminal its own colours back on exit. Set `theme = "terminal"` in `thord.toml` to keep your terminal theme. Terminals that ignore OSC 10/11 (macOS Terminal.app) keep their own background.
+- The UI paints the terminal's background ink (#15171A) and text paper (#F6F5F2), and gives the terminal its own colours back on exit. Set `theme = "terminal"` in `thor.toml` to keep your terminal theme. Terminals that ignore OSC 10/11 (macOS Terminal.app) keep their own background.
 
 Effort is sent as `output_config.effort` (Anthropic) or `reasoning_effort` (OpenAI and OpenRouter); fast mode as `speed: "fast"` with the `fast-mode-2026-02-01` beta (Claude Opus 5.5, Fable 5.2, Mythos 5.2) or `service_tier: "fast"` (OpenAI). Set defaults per endpoint with `effort = "high"` and `fast = true`.
 

@@ -13,7 +13,7 @@ use clap::Parser;
 use futures::stream::{self, Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
-use sessions::{Meta, Session, SessionHost, State, Store};
+use sessions::{Factory, Meta, Session, SessionHost, State, Store};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,7 +28,7 @@ use thor_core::selftest::Probe;
 #[derive(Parser)]
 #[command(name = "thord", version, about = "thor daemon: agent sessions over HTTP")]
 struct Args {
-    /// Config file. Default: $THOR_CONFIG, /etc/thor/thord.toml, ~/.config/thor/thord.toml.
+    /// Config file. Default: $THOR_CONFIG, ~/.config/thor/thor.toml, /etc/thor/thord.toml (read-only).
     #[arg(long)]
     config: Option<PathBuf>,
     /// Run the endpoint self-test, print the results and exit.
@@ -85,7 +85,7 @@ fn shared_mcp(m: &Arc<McpClients>) -> Option<Arc<McpClients>> {
     (!m.is_empty()).then(|| m.clone())
 }
 
-/// Start the operator's `[mcp_servers]` and `~/.config/thor/mcp.json`.
+/// Start `[mcp_servers]` from thor.toml and `~/.config/thor/mcp.json`.
 /// Project `.mcp.json` files are not read: the daemon serves many working
 /// directories and has no terminal to ask about trusting one.
 async fn start_mcp(cfg: &Config, http: &thor_core::reqwest::Client) -> McpClients {
@@ -131,16 +131,21 @@ async fn main() -> anyhow::Result<()> {
     check_loopback(&web_addr)?;
 
     let mcp = Arc::new(start_mcp(&cfg, &http).await);
-    let dir = Store::default_dir();
-    // Build agents for saved sessions before the App exists.
-    let factory = |name: &str, cwd: &Path| -> Option<Agent> {
-        let ep = cfg.endpoint(name).ok()?.clone();
-        let mut agent = Agent::new(http.clone(), ep, cwd.to_path_buf(), rules.clone());
-        agent.mcp = shared_mcp(&mcp);
-        agent.compaction = cfg.compaction;
-        Some(agent)
+    // The session store shared with `thor` and `thor acp`.
+    let files = thor_core::store::Store::open_default()?;
+    let dir = files.dir().to_path_buf();
+    // Builds agents for sessions found in the store, now and on re-scans.
+    let factory: Factory = {
+        let (cfg, http, rules, mcp) = (cfg.clone(), http.clone(), rules.clone(), mcp.clone());
+        Box::new(move |name: &str, cwd: &Path| -> Option<Agent> {
+            let ep = cfg.endpoint(name).ok()?.clone();
+            let mut agent = Agent::new(http.clone(), ep, cwd.to_path_buf(), rules.clone());
+            agent.mcp = shared_mcp(&mcp);
+            agent.compaction = cfg.compaction;
+            Some(agent)
+        })
     };
-    let (store, problems) = Store::open(dir.clone(), &factory)?;
+    let (store, problems) = Store::open(files, factory);
     for p in problems {
         eprintln!("thord: {p}");
     }
@@ -214,11 +219,9 @@ async fn main() -> anyhow::Result<()> {
     let b = axum::serve(tcp, router).with_graceful_shutdown(shutdown());
     let r = tokio::try_join!(async { a.await }, async { b.await });
     let _ = std::fs::remove_file(&socket);
-    for s in app.store.list() {
-        if let Some(s) = app.store.get(&s.id) {
-            if matches!(s.state(), State::Running | State::Waiting) {
-                s.stop().await;
-            }
+    for s in app.store.loaded() {
+        if s.running_here() {
+            let _ = s.stop().await;
         }
     }
     r?;
@@ -376,7 +379,7 @@ async fn create_session(AxState(app): AxState<Shared>, body: Option<Json<CreateB
     let Some(agent) = app.make_agent(&ep, &cwd) else {
         return err(StatusCode::BAD_REQUEST, format!("unknown endpoint `{ep}`"));
     };
-    let s = app.store.create(&ep, &cwd, agent).await;
+    let s = app.store.create(&cwd, agent).await;
     (StatusCode::CREATED, Json(s.snapshot())).into_response()
 }
 
@@ -404,11 +407,15 @@ async fn post_message(
     if body.text.trim().is_empty() {
         return err(StatusCode::BAD_REQUEST, "text is empty");
     }
-    if !s.try_start() {
-        return err(StatusCode::CONFLICT, "a turn is already running");
-    }
+    let lock = match s.try_start() {
+        Ok(l) => l,
+        Err(m) => return err(StatusCode::CONFLICT, m),
+    };
+    // Continue from whatever another interface last saved.
+    app.store.reload(&s);
     let s2 = s.clone();
     let task = tokio::spawn(async move {
+        let _lock = lock;
         let mut agent = s2.agent.lock().await;
         let mut host = SessionHost(s2.clone());
         let result = agent.run(&body.text, &mut host).await;
@@ -422,6 +429,7 @@ async fn post_message(
             Err(_) => s2.set_state(State::Error),
         }
         s2.save().await;
+        s2.done();
     });
     s.set_task(task.abort_handle());
     StatusCode::ACCEPTED.into_response()
@@ -445,7 +453,10 @@ async fn set_endpoint(
         Ok(ep) => ep.clone(),
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    if matches!(s.state(), State::Running | State::Waiting) {
+    if let Some(e) = s.held_elsewhere() {
+        return err(StatusCode::CONFLICT, e.to_string());
+    }
+    if s.running_here() {
         return err(StatusCode::CONFLICT, "stop the running turn before switching endpoints");
     }
     let changed = {
@@ -489,19 +500,24 @@ async fn compact(AxState(app): AxState<Shared>, UrlPath(id): UrlPath<String>) ->
         Ok(s) => s,
         Err(r) => return r,
     };
-    if !s.try_start() {
-        return err(StatusCode::CONFLICT, "a turn is already running");
-    }
+    let lock = match s.try_start() {
+        Ok(l) => l,
+        Err(m) => return err(StatusCode::CONFLICT, m),
+    };
+    app.store.reload(&s);
     let too_short = {
         let agent = s.agent.lock().await;
         thor_core::compact::split_point(&agent.history, thor_core::compact::KEEP_EXCHANGES).is_none()
     };
     if too_short {
         s.set_state(State::Idle);
+        s.done();
+        drop(lock);
         return err(StatusCode::BAD_REQUEST, "the conversation is too short to compact");
     }
     let s2 = s.clone();
     let task = tokio::spawn(async move {
+        let _lock = lock;
         let mut agent = s2.agent.lock().await;
         let mut host = SessionHost(s2.clone());
         let result = agent.compact(&mut host).await;
@@ -514,6 +530,7 @@ async fn compact(AxState(app): AxState<Shared>, UrlPath(id): UrlPath<String>) ->
             }
         }
         s2.save().await;
+        s2.done();
     });
     s.set_task(task.abort_handle());
     StatusCode::ACCEPTED.into_response()
@@ -521,10 +538,10 @@ async fn compact(AxState(app): AxState<Shared>, UrlPath(id): UrlPath<String>) ->
 
 async fn stop(AxState(app): AxState<Shared>, UrlPath(id): UrlPath<String>) -> Response {
     match find(&app, &id) {
-        Ok(s) => {
-            s.stop().await;
-            StatusCode::NO_CONTENT.into_response()
-        }
+        Ok(s) => match s.stop().await {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(m) => err(StatusCode::CONFLICT, m),
+        },
         Err(r) => r,
     }
 }
@@ -546,17 +563,26 @@ async fn events(
     let backlog = s.events_after(q.after);
     let last = backlog.last().map(|e| e.seq).unwrap_or(q.after);
     let stop = app.shutdown.subscribe();
-    let live = stream::unfold((rx, last, stop), |(mut rx, last, mut stop)| async move {
+    // A turn running in another interface (thor in a terminal, an editor)
+    // writes only to the store: poll its event log so it shows up live.
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let tail = (app.clone(), s.clone(), tick);
+    let live = stream::unfold((rx, last, stop, tail), |(mut rx, last, mut stop, mut tail)| async move {
         loop {
             let got = tokio::select! {
                 r = rx.recv() => r,
                 _ = stop.wait_for(|v| *v) => return None,
+                _ = tail.2.tick() => {
+                    tail.0.store.refresh(&tail.1);
+                    continue;
+                }
             };
             match got {
                 Ok(ev) if ev.seq <= last => continue,
                 Ok(ev) => {
                     let seq = ev.seq;
-                    return Some((ev, (rx, seq, stop)));
+                    return Some((ev, (rx, seq, stop, tail)));
                 }
                 // A slow client fell behind the buffer: end the stream so it
                 // reconnects with ?after= and replays from disk-backed memory.

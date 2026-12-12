@@ -4,7 +4,36 @@ thord serves this API on its unix socket and on the loopback web address
 (default `http://127.0.0.1:7420`). The web UI in `web/` is served from `/`.
 All bodies are JSON. Times are RFC 3339 UTC strings (`2026-12-12T05:04:00Z`).
 
-Auth is the stub module: every request is allowed. Operators replace it.
+thor is single-user: one person, several interfaces (`thor` in a terminal,
+this API and the web UI via thord, editors via `thor acp`). They share one
+config file (`thor.toml`, see below), one session store, and the same key,
+permission and MCP files, so a session started in one interface can be read and
+continued in any other.
+
+Auth is the stub module: every request is allowed. Replace it if thord listens
+anywhere other than loopback.
+
+## Shared files
+
+| What | Where |
+| --- | --- |
+| Config | `$THOR_CONFIG`, else `~/.config/thor/thor.toml`; `/etc/thor/thord.toml` is a read-only last resort. An existing `~/.config/thor/thord.toml` is renamed to `thor.toml` once. |
+| Sessions | `$XDG_DATA_HOME/thor/sessions`, else `~/.local/share/thor/sessions` |
+| Keys | `~/.local/share/thor/auth.json` (mode 0600) |
+| Permission rules | `~/.config/thor/permissions.toml` |
+| MCP servers | `[mcp_servers]` in `thor.toml`, `~/.config/thor/mcp.json`, and which project `.mcp.json` files you trusted (`~/.config/thor/mcp-trusted.json`, used by `thor` and `thor acp`) |
+
+Each session in the store is `<id>.json` (the Session object below plus the
+conversation history, replaced atomically) and `<id>.events.jsonl` (the event
+log, append-only, one Event per line with contiguous `seq`). Every interface
+writes the same events, so a session run in the terminal shows its full feed
+here. Sessions saved by older `thor` versions in `~/.local/share/thor/cli/` are
+imported on first use and the old directory is renamed `cli.migrated`.
+
+While an interface runs a turn it holds `<id>.lock` (its pid and interface).
+A lock whose process has died is stale and is taken over. thord re-scans the
+store on every session request and tails the event log of a session another
+interface is running, so SSE clients see that turn live.
 
 ## Health
 
@@ -37,7 +66,7 @@ Auth is the stub module: every request is allowed. Operators replace it.
 Seatbelt), `bwrap` (Linux bubblewrap) or `none`. Under a sandbox, commands and
 the `write`/`edit` tools may only write inside the session's working directory,
 the temp directories and any `[sandbox] allow_write` paths. Reads and network
-are not restricted. The operator sets it in `thord.toml`:
+are not restricted. Set it in `thor.toml`:
 
 ```toml
 [sandbox]
@@ -50,7 +79,7 @@ is not installed stops `thord` from starting.
 
 ## Endpoints
 
-`GET /api/endpoints` returns the operator's endpoints in config order. Users
+`GET /api/endpoints` returns the configured endpoints in config order. Clients
 pick one by `name`; they never send a URL.
 
 ```json
@@ -93,7 +122,8 @@ startup. They are shared by every session; their tools reach the model as
 ]
 ```
 
-`source` is `operator` (`[mcp_servers]` in `thord.toml`) or `user`
+`source` is `operator` (`[mcp_servers]` in `thor.toml`; the name is kept for
+compatibility) or `user`
 (`~/.config/thor/mcp.json`, in the Claude Code `.mcp.json` format). thord does
 not read project `.mcp.json` files. `target` is the command line or URL; env
 and header values are never shown. A server that failed to start keeps its
@@ -112,8 +142,8 @@ headers = { Authorization = "Bearer ${WEB_MCP_TOKEN}" }
 ```
 
 `${VAR}` and `${VAR:-default}` are read from thord's environment. Stdio
-servers run as thord's user, outside the `bash` sandbox: they are programs the
-operator chose to run. Their tool calls still go through permission rules:
+servers run as thord's user, outside the `bash` sandbox: they are programs you
+chose to run. Their tool calls still go through permission rules:
 the subject is the full tool name (`mcp__github__get_issue(*)`, or
 `mcp(mcp__github__*)` for a whole server), and with no matching rule the user
 is asked.
@@ -127,16 +157,28 @@ Session object:
   "id": "a3f9c2",
   "title": "summarise this repo",
   "endpoint": "pxpipe",
+  "model": "claude-sonnet-5-5",
   "cwd": "/Users/me/Projects/atlas",
   "state": "running",
   "created_at": "2026-12-12T05:04:00Z",
   "updated_at": "2026-12-12T05:04:19Z",
-  "usage": { "input_tokens": 12431, "output_tokens": 1208 }
+  "usage": { "input_tokens": 12431, "output_tokens": 1208 },
+  "interface": "web"
 }
 ```
 
+`interface` is the interface that last ran a turn on the session: `cli` (thor
+in a terminal), `web` (this API) or `acp` (an editor). `model` is the model it
+last used, empty if unknown.
+
 `state` is `idle` (waiting for a message), `running`, `waiting` (a permission
-request is open), `stopped` or `error`.
+request is open), `stopped` or `error`. A session another interface is running
+shows `running` here too.
+
+`409` means the session is busy. If another interface holds its turn lock the
+body names it, e.g. `{ "error": "session a3f9c2 is running in thor (pid 4312)" }`;
+messages, `stop`, `endpoint` and `compact` all return it until that turn ends.
+thord cannot stop a turn running in another process.
 
 | Method | Path | Body | Response |
 | --- | --- | --- | --- |
@@ -144,9 +186,9 @@ request is open), `stopped` or `error`.
 | POST | `/api/sessions` | `{ "endpoint"?: string, "cwd"?: string }` | `201 Session` |
 | GET | `/api/sessions/:id` | | `{ "session": Session, "events": [Event] }` |
 | POST | `/api/sessions/:id/messages` | `{ "text": string }` | `202`, `409` if running |
-| POST | `/api/sessions/:id/endpoint` | `{ "endpoint": string }` | `200 Session`, `400` unknown name |
+| POST | `/api/sessions/:id/endpoint` | `{ "endpoint": string }` | `200 Session`, `400` unknown name, `409` if running |
 | POST | `/api/sessions/:id/permissions/:request_id` | `{ "decision": "allow_once" \| "allow_always" \| "deny" }` | `204` |
-| POST | `/api/sessions/:id/stop` | | `204` |
+| POST | `/api/sessions/:id/stop` | | `204`, `409` if running in another interface |
 | POST | `/api/sessions/:id/compact` | | `202`, `409` if running, `400` if too short to compact |
 | GET | `/api/sessions/:id/events?after=N` | | SSE stream |
 

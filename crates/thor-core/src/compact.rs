@@ -7,7 +7,7 @@
 //! that starts an exchange, so a `tool_use` is never separated from its
 //! `tool_result`.
 //!
-//! The operator picks the strategy in `thord.toml` with
+//! The strategy is set in `thor.toml` with
 //! `compaction = "summary" | "truncate" | "off"`; `off` disables automatic
 //! compaction, and an explicit `/compact` then uses `summary`.
 

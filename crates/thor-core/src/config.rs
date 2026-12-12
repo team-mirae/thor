@@ -1,6 +1,6 @@
-//! Operator configuration.
+//! The config file, `thor.toml`, shared by `thor`, `thord` and `thor acp`.
 //!
-//! Base URLs are set by the operator only. Users pick an endpoint by name
+//! Base URLs live in the config only. Sessions pick an endpoint by name
 //! (e.g. `Provider`, `pxpipe`, `proxy-test`); they never supply a URL.
 
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ pub enum Protocol {
 }
 
 impl Protocol {
-    /// Model used when the operator does not set one.
+    /// Model used when the config does not set one.
     pub fn default_model(self) -> &'static str {
         match self {
             Protocol::Anthropic => "claude-sonnet-5-5",
@@ -23,7 +23,7 @@ impl Protocol {
         }
     }
 
-    /// Environment variable read for the API key when the operator does not name one.
+    /// Environment variable read for the API key when the config does not name one.
     pub fn default_key_env(self) -> &'static str {
         match self {
             Protocol::Anthropic => "ANTHROPIC_API_KEY",
@@ -319,27 +319,36 @@ impl Config {
         }
     }
 
-    /// Names users may choose from, in operator order.
+    /// Endpoint names, in config order.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.endpoints.iter().map(|e| e.name.as_str())
     }
 
-    /// Paths searched for the operator config, in order: `$THOR_CONFIG`,
-    /// `/etc/thor/thord.toml`, `~/.config/thor/thord.toml`.
+    /// Paths searched for the config, in order: `$THOR_CONFIG`,
+    /// `~/.config/thor/thor.toml`, then the old system-wide
+    /// `/etc/thor/thord.toml` (read, never written).
     pub fn search_paths() -> Vec<std::path::PathBuf> {
-        let mut v = Vec::new();
-        if let Ok(p) = std::env::var("THOR_CONFIG") {
-            v.push(p.into());
-        }
-        v.push("/etc/thor/thord.toml".into());
-        if let Some(h) = crate::home_dir() {
-            v.push(h.join(".config/thor/thord.toml"));
-        }
-        v
+        search_paths_for(thor_config_env(), crate::home_dir().as_deref())
     }
 
     /// Load from an explicit path, or the first search path that exists.
+    /// Without either, a `~/.config/thor/thord.toml` from older versions is
+    /// first renamed to `thor.toml`.
     pub fn load(explicit: Option<&std::path::Path>) -> Result<(Self, std::path::PathBuf), LoadError> {
+        if explicit.is_none()
+            && thor_config_env().is_none()
+            && let Some(dir) = user_config_dir()
+        {
+            match rename_legacy(&dir) {
+                Ok(Some(new)) => eprintln!(
+                    "thor: renamed {} to {} (one config for thor, thord and thor acp)",
+                    dir.join(LEGACY_FILE_NAME).display(),
+                    new.display()
+                ),
+                Ok(None) => {}
+                Err(e) => eprintln!("thor: could not rename {}: {e}", dir.join(LEGACY_FILE_NAME).display()),
+            }
+        }
         let path = match explicit {
             Some(p) => p.to_path_buf(),
             None => Self::search_paths()
@@ -352,6 +361,46 @@ impl Config {
         let cfg = Self::from_toml(&text).map_err(|e| LoadError::Invalid { path: path.clone(), err: e })?;
         Ok((cfg, path))
     }
+}
+
+/// The config file's name.
+pub const FILE_NAME: &str = "thor.toml";
+/// Its name before thor, thord and thor acp shared one file.
+pub const LEGACY_FILE_NAME: &str = "thord.toml";
+/// Old system-wide location, still read as a last resort but never written.
+pub const SYSTEM_PATH: &str = "/etc/thor/thord.toml";
+
+/// `$THOR_CONFIG`, if set and not empty.
+pub fn thor_config_env() -> Option<std::path::PathBuf> {
+    std::env::var_os("THOR_CONFIG").filter(|v| !v.is_empty()).map(Into::into)
+}
+
+/// `~/.config/thor`.
+pub fn user_config_dir() -> Option<std::path::PathBuf> {
+    crate::home_dir().map(|h| h.join(".config/thor"))
+}
+
+/// [`Config::search_paths`] for a given `$THOR_CONFIG` and home directory.
+pub fn search_paths_for(env: Option<std::path::PathBuf>, home: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
+    let mut v = Vec::new();
+    v.extend(env);
+    if let Some(h) = home {
+        v.push(h.join(".config/thor").join(FILE_NAME));
+    }
+    v.push(SYSTEM_PATH.into());
+    v
+}
+
+/// In `dir`, rename `thord.toml` to `thor.toml` when only the old file
+/// exists. Returns the new path if it renamed.
+pub fn rename_legacy(dir: &std::path::Path) -> std::io::Result<Option<std::path::PathBuf>> {
+    let old = dir.join(LEGACY_FILE_NAME);
+    let new = dir.join(FILE_NAME);
+    if new.exists() || !old.is_file() {
+        return Ok(None);
+    }
+    std::fs::rename(&old, &new)?;
+    Ok(Some(new))
 }
 
 /// Replace `${VAR}` with `get(VAR)`, or nothing when unset.
@@ -388,6 +437,35 @@ pub enum LoadError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn searches_thor_toml_then_the_old_system_file() {
+        let home = std::path::Path::new("/home/me");
+        assert_eq!(
+            search_paths_for(Some("/x/c.toml".into()), Some(home)),
+            vec![std::path::PathBuf::from("/x/c.toml"), home.join(".config/thor/thor.toml"), SYSTEM_PATH.into()]
+        );
+        assert_eq!(search_paths_for(None, None), vec![std::path::PathBuf::from(SYSTEM_PATH)]);
+    }
+
+    #[test]
+    fn renames_the_legacy_file_once() {
+        let dir = std::env::temp_dir().join(format!("thor-cfg-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Nothing to do without the old file.
+        assert_eq!(rename_legacy(&dir).unwrap(), None);
+        std::fs::write(dir.join("thord.toml"), "# old\n").unwrap();
+        assert_eq!(rename_legacy(&dir).unwrap(), Some(dir.join("thor.toml")));
+        assert!(!dir.join("thord.toml").exists());
+        assert_eq!(std::fs::read_to_string(dir.join("thor.toml")).unwrap(), "# old\n");
+        // With both present, the new one wins and the old one is left alone.
+        std::fs::write(dir.join("thord.toml"), "# stray\n").unwrap();
+        assert_eq!(rename_legacy(&dir).unwrap(), None);
+        assert_eq!(std::fs::read_to_string(dir.join("thor.toml")).unwrap(), "# old\n");
+        assert!(dir.join("thord.toml").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn expands_env_in_headers() {

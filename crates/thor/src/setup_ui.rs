@@ -1,5 +1,5 @@
-//! `thor setup` and `thor endpoint …`: add, remove and edit endpoints in the
-//! operator config from inside thor, instead of hand-editing TOML.
+//! `thor setup` and `thor endpoint …`: add, remove and edit endpoints in
+//! `thor.toml` from inside thor, instead of hand-editing TOML.
 
 use crate::auth_ui;
 use std::path::{Path, PathBuf};
@@ -16,14 +16,15 @@ pub fn parse_protocol(s: &str) -> anyhow::Result<Protocol> {
 }
 
 /// Where edits go: `$THOR_CONFIG` if set (even before the file exists), else the
-/// loaded config, else the user's own config file.
+/// loaded config, else `~/.config/thor/thor.toml`. The read-only fallback
+/// `/etc/thor/thord.toml` is never written.
 pub fn target_path(loaded: Option<&Path>) -> anyhow::Result<PathBuf> {
-    if let Some(env) = std::env::var_os("THOR_CONFIG").filter(|v| !v.is_empty()) {
-        return Ok(env.into());
+    if let Some(env) = thor_core::config::thor_config_env() {
+        return Ok(env);
     }
     match loaded {
-        Some(p) => Ok(p.to_path_buf()),
-        None => setup::user_config_path().ok_or_else(|| anyhow::anyhow!("no home directory; set THOR_CONFIG")),
+        Some(p) if p != Path::new(thor_core::config::SYSTEM_PATH) => Ok(p.to_path_buf()),
+        _ => setup::user_config_path().ok_or_else(|| anyhow::anyhow!("no home directory; set THOR_CONFIG")),
     }
 }
 

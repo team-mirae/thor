@@ -7,6 +7,7 @@ import type {
   SessionEvent,
   SessionState,
   StopReason,
+  SubagentEvent,
   Usage,
 } from "../api/types";
 
@@ -16,6 +17,18 @@ export interface ToolRow {
   summary: string;
   input: Record<string, unknown>;
   result?: { ok: boolean; summary: string; output: string };
+  /** For a `task` call: what its subagent has done so far. */
+  sub?: SubRow[];
+}
+
+/** One line of subagent activity under its `task` row. */
+export interface SubRow {
+  key: string;
+  /** The subagent's call id; empty for errors. */
+  callId: string;
+  tool: string;
+  summary: string;
+  result?: { ok: boolean; summary: string };
 }
 
 export type FeedItem =
@@ -37,6 +50,7 @@ export type FeedItem =
     }
   | { kind: "endpoint"; key: string; endpoint: string }
   | { kind: "turn"; key: string; reason: StopReason }
+  | { kind: "compacted"; key: string; beforeTokens: number; afterMessages: number; strategy: string }
   | { kind: "error"; key: string; message: string };
 
 export interface FileRead {
@@ -241,10 +255,59 @@ export function applyEvent(state: FeedState, ev: SessionEvent): FeedState {
         session: withState(state, "error"),
       };
 
+    case "compacted":
+      return {
+        ...state,
+        lastSeq,
+        items: [
+          ...closeAssistant(items),
+          {
+            kind: "compacted",
+            key,
+            beforeTokens: ev.before_tokens,
+            afterMessages: ev.after_messages,
+            strategy: ev.strategy,
+          },
+        ],
+        session: patchSession(state, {
+          usage: { input_tokens: 0, output_tokens: state.session?.usage.output_tokens ?? 0 },
+        }),
+      };
+
+    case "subagent":
+      return { ...state, lastSeq, items: applySubagent(items, ev.call_id, ev.event, key) };
+
     default:
       // Unknown event types from a newer thord: remember the seq, show nothing.
       return { ...state, lastSeq };
   }
+}
+
+/** Adds a subagent's event to the rows of the `task` call that started it. */
+function applySubagent(items: FeedItem[], taskId: string, sub: SubagentEvent, key: string): FeedItem[] {
+  // Unknown nested types from a newer thord are ignored.
+  const update = (rows: SubRow[]): SubRow[] => {
+    switch (sub?.type) {
+      case "tool_call":
+        return [...rows, { key, callId: sub.call_id, tool: sub.tool, summary: sub.summary }];
+      case "tool_result":
+        return rows.map((r) =>
+          r.callId === sub.call_id ? { ...r, result: { ok: sub.ok, summary: sub.summary } } : r,
+        );
+      case "error":
+        return [...rows, { key, callId: "", tool: "error", summary: sub.message, result: { ok: false, summary: "" } }];
+      default:
+        return rows;
+    }
+  };
+  return items.map((it) =>
+    it.kind === "tools" && it.rows.some((r) => r.callId === taskId)
+      ? {
+          ...it,
+          rows: it.rows.map((r) => (r.callId === taskId ? { ...r, sub: update(r.sub ?? []) } : r)),
+        }
+      : it,
+  );
 }
 
 function closeAssistant(items: FeedItem[]): FeedItem[] {

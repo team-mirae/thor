@@ -85,6 +85,7 @@ mod tests {
             protocol: crate::config::Protocol::Openai,
             model: None,
             api_key_env: None,
+            context_window: None,
         };
         let p = probe(&reqwest::Client::new(), &ep).await;
         assert_eq!(p.status, Status::Error, "{p:?}");

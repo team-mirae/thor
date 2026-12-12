@@ -97,9 +97,51 @@ request is open), `stopped` or `error`.
 | POST | `/api/sessions/:id/endpoint` | `{ "endpoint": string }` | `200 Session`, `400` unknown name |
 | POST | `/api/sessions/:id/permissions/:request_id` | `{ "decision": "allow_once" \| "allow_always" \| "deny" }` | `204` |
 | POST | `/api/sessions/:id/stop` | | `204` |
+| POST | `/api/sessions/:id/compact` | | `202`, `409` if running, `400` if too short to compact |
 | GET | `/api/sessions/:id/events?after=N` | | SSE stream |
 
 Errors are `{ "error": "message" }` with a 4xx/5xx status.
+
+### Compaction
+
+When a model call's input passes 80% of the endpoint's context window, the
+agent replaces older history before its next call. `POST
+/api/sessions/:id/compact` does the same on demand; it runs like a turn
+(`running`, then `idle`) and ends with a `compacted` event, or an `error`
+event and state `error` if it failed. The last three user exchanges (the
+current one included) are kept verbatim, and the cut is always at a user
+message, so a tool call is never separated from its result.
+
+```toml
+compaction = "summary"     # summary (default) | truncate | off
+
+[[endpoint]]
+name = "Provider"
+base_url = "https://api.anthropic.com"
+protocol = "anthropic"
+context_window = 200000    # tokens; default 128000
+```
+
+`summary` sends the older part, as a transcript, to the same endpoint (no
+tools) and keeps the summary; if that call fails it falls back to `truncate`.
+`truncate` drops the older part and leaves a note. `off` disables automatic
+compaction; an explicit compact then uses `summary`.
+
+### Subagents
+
+The model may call the `task` tool (`{ "description": string, "prompt": string }`)
+to start a subagent: a fresh agent on the same endpoint, working directory and
+permission rules, with an empty history and the same turn limit. Its final
+message becomes the `task` call's result. Subagents cannot start subagents.
+Several `task` calls in one assistant message run concurrently.
+
+The `task` call is an ordinary `tool_call` / `tool_result` pair (`tool` is
+`task`, `summary` the description). While it runs, the subagent's tool calls
+arrive as `subagent` events carrying the task's `call_id`. Its permission
+questions are ordinary `permission_request` events (answered with the usual
+`POST .../permissions/:request_id`): `summary` starts with `[<description>]`
+and `call_id` is `<task call_id>/<subagent call_id>`. Questions are asked one
+at a time; "always allow" applies to the parent session too.
 
 ## Events
 
@@ -121,3 +163,13 @@ Every event has `seq`, `at` and `type`. Types:
 | `endpoint_changed` | `endpoint` |
 | `turn_done` | `stop_reason` (`end_turn`, `stopped`, `max_turns`) |
 | `error` | `message` |
+| `compacted` | `before_tokens` (input tokens of the last call before compacting), `after_messages` (history length after), `strategy` (`summary` or `truncate`) |
+| `subagent` | `call_id` (the `task` call), `event` (the subagent's own `tool_call`, `tool_result`, `error` or `compacted` event, without `seq`/`at`; its call ids are local to that subagent) |
+
+Clients should ignore event types they do not know; new types may be added.
+After `compacted`, the session's `usage.input_tokens` reads 0 until the next
+model call reports the real figure.
+
+```json
+{"seq":41,"at":"2026-12-12T05:06:10Z","type":"subagent","call_id":"toolu_01","event":{"type":"tool_call","call_id":"call_0","tool":"grep","summary":"fn compact","input":{"pattern":"fn compact"}}}
+```

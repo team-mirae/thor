@@ -46,6 +46,10 @@ pub struct Endpoint {
     /// The key itself never goes in the config file.
     #[serde(default)]
     pub api_key_env: Option<String>,
+    /// Context window in tokens. Automatic compaction starts when a model
+    /// call's input passes 80% of it. Defaults to 128000.
+    #[serde(default)]
+    pub context_window: Option<u64>,
 }
 
 impl Endpoint {
@@ -55,6 +59,11 @@ impl Endpoint {
 
     pub fn key_env(&self) -> &str {
         self.api_key_env.as_deref().unwrap_or(self.protocol.default_key_env())
+    }
+
+    /// Context window in tokens: the configured value or 128000.
+    pub fn context_window(&self) -> u64 {
+        self.context_window.unwrap_or(crate::compact::DEFAULT_CONTEXT_WINDOW)
     }
 
     /// The API key from the environment, if set.
@@ -114,6 +123,10 @@ pub struct Config {
     /// OS sandbox for the `bash` tool and write checks for `write` and `edit`.
     #[serde(default)]
     pub sandbox: crate::sandbox::SandboxConfig,
+    /// How old history is condensed when the context fills up:
+    /// `summary` (default), `truncate` or `off`.
+    #[serde(default)]
+    pub compaction: crate::compact::Compaction,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -130,6 +143,8 @@ pub enum ConfigError {
     BadScheme(String),
     #[error("unknown endpoint `{0}`")]
     UnknownEndpoint(String),
+    #[error("endpoint `{0}`: context_window must be at least 1024")]
+    BadContextWindow(String),
 }
 
 impl Config {
@@ -153,6 +168,9 @@ impl Config {
             }
             if !(ep.base_url.starts_with("https://") || ep.base_url.starts_with("http://")) {
                 return Err(ConfigError::BadScheme(ep.name.clone()));
+            }
+            if ep.context_window.is_some_and(|w| w < 1024) {
+                return Err(ConfigError::BadContextWindow(ep.name.clone()));
             }
         }
         if let Some(d) = &self.default_endpoint {
@@ -276,5 +294,21 @@ protocol = "openai"
     fn bad_default_rejected() {
         let s = SAMPLE.replace("default_endpoint = \"Provider\"", "default_endpoint = \"nope\"");
         assert_eq!(Config::from_toml(&s).unwrap_err(), ConfigError::UnknownEndpoint("nope".into()));
+    }
+
+    #[test]
+    fn compaction_and_context_window() {
+        let c = Config::from_toml(SAMPLE).unwrap();
+        assert_eq!(c.compaction, crate::compact::Compaction::Summary);
+        assert_eq!(c.endpoints[0].context_window(), 128_000);
+        let s = format!("compaction = \"truncate\"\n{}", SAMPLE.replace("protocol = \"openai\"", "protocol = \"openai\"\ncontext_window = 32000"));
+        let c = Config::from_toml(&s).unwrap();
+        assert_eq!(c.compaction, crate::compact::Compaction::Truncate);
+        assert_eq!(c.endpoint("proxy-test").unwrap().context_window(), 32_000);
+        let off = format!("compaction = \"off\"\n{SAMPLE}");
+        assert_eq!(Config::from_toml(&off).unwrap().compaction, crate::compact::Compaction::Off);
+        assert!(matches!(Config::from_toml(&format!("compaction = \"magic\"\n{SAMPLE}")), Err(ConfigError::Parse(_))));
+        let tiny = SAMPLE.replace("protocol = \"openai\"", "protocol = \"openai\"\ncontext_window = 10");
+        assert_eq!(Config::from_toml(&tiny).unwrap_err(), ConfigError::BadContextWindow("proxy-test".into()));
     }
 }

@@ -91,7 +91,21 @@ export type SessionEvent = EventBase &
     | { type: "endpoint_changed"; endpoint: string }
     | { type: "turn_done"; stop_reason: StopReason }
     | { type: "error"; message: string }
+    | {
+        type: "compacted";
+        before_tokens: number;
+        after_messages: number;
+        strategy: string;
+      }
+    | { type: "subagent"; call_id: string; event: SubagentEvent }
   );
+
+/** A subagent's own event, carried by a `subagent` event (no seq/at). */
+export type SubagentEvent =
+  | { type: "tool_call"; call_id: string; tool: string; summary: string; input?: Record<string, unknown> }
+  | { type: "tool_result"; call_id: string; ok: boolean; summary: string; output?: string }
+  | { type: "error"; message: string }
+  | { type: "compacted"; before_tokens: number; after_messages: number; strategy: string };
 
 export type EventOf<T extends SessionEvent["type"]> = Extract<SessionEvent, { type: T }>;
 

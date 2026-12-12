@@ -72,6 +72,22 @@ pub enum EventKind {
     Error {
         message: String,
     },
+    /// Older history was replaced by a summary (or dropped) to free context.
+    Compacted {
+        /// Input tokens of the last model call before compacting.
+        before_tokens: u64,
+        /// Messages in the history afterwards.
+        after_messages: usize,
+        /// `summary` or `truncate`.
+        strategy: String,
+    },
+    /// Activity of the subagent started by the `task` tool call `call_id`.
+    /// `event` is the subagent's own `tool_call`, `tool_result`, `error` or
+    /// `compacted` event; its call ids are local to that subagent.
+    Subagent {
+        call_id: String,
+        event: Box<EventKind>,
+    },
 }
 
 #[cfg(test)]
@@ -92,5 +108,21 @@ mod tests {
         );
         let back: Event = serde_json::from_value(v).unwrap();
         assert_eq!(back, e);
+    }
+
+    #[test]
+    fn nested_subagent_event() {
+        let e = EventKind::Subagent {
+            call_id: "t1".into(),
+            event: Box::new(EventKind::ToolResult { call_id: "c1".into(), ok: true, summary: "ok".into(), output: "x".into() }),
+        };
+        let v = serde_json::to_value(&e).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"type":"subagent","call_id":"t1","event":{"type":"tool_result","call_id":"c1","ok":true,"summary":"ok","output":"x"}})
+        );
+        assert_eq!(serde_json::from_value::<EventKind>(v).unwrap(), e);
+        let c = serde_json::to_value(EventKind::Compacted { before_tokens: 9, after_messages: 3, strategy: "summary".into() }).unwrap();
+        assert_eq!(c, serde_json::json!({"type":"compacted","before_tokens":9,"after_messages":3,"strategy":"summary"}));
     }
 }

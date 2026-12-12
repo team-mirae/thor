@@ -1,6 +1,7 @@
 //! Shared types for `thor` (CLI) and `thord` (daemon).
 
 pub mod agent;
+pub mod compact;
 pub mod config;
 pub mod events;
 pub mod permissions;
@@ -8,7 +9,10 @@ pub mod provider;
 pub mod sandbox;
 pub mod selftest;
 pub mod sse;
+pub mod subagent;
 pub mod term;
+#[cfg(test)]
+pub(crate) mod testutil;
 pub mod tools;
 
 pub use reqwest;

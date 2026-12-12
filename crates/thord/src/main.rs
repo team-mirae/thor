@@ -53,7 +53,9 @@ type Shared = Arc<App>;
 impl App {
     fn make_agent(&self, endpoint: &str, cwd: &Path) -> Option<Agent> {
         let ep = self.cfg.endpoint(endpoint).ok()?.clone();
-        Some(Agent::new(self.http.clone(), ep, cwd.to_path_buf(), self.rules.clone()))
+        let mut agent = Agent::new(self.http.clone(), ep, cwd.to_path_buf(), self.rules.clone());
+        agent.compaction = self.cfg.compaction;
+        Some(agent)
     }
 }
 
@@ -80,7 +82,9 @@ async fn main() -> anyhow::Result<()> {
     // Build agents for saved sessions before the App exists.
     let factory = |name: &str, cwd: &Path| -> Option<Agent> {
         let ep = cfg.endpoint(name).ok()?.clone();
-        Some(Agent::new(http.clone(), ep, cwd.to_path_buf(), rules.clone()))
+        let mut agent = Agent::new(http.clone(), ep, cwd.to_path_buf(), rules.clone());
+        agent.compaction = cfg.compaction;
+        Some(agent)
     };
     let (store, problems) = Store::open(dir.clone(), &factory)?;
     for p in problems {
@@ -203,6 +207,7 @@ fn router(app: Shared) -> Router {
         .route("/sessions/{id}/endpoint", post(set_endpoint))
         .route("/sessions/{id}/permissions/{request_id}", post(decide))
         .route("/sessions/{id}/stop", post(stop))
+        .route("/sessions/{id}/compact", post(compact))
         .route("/sessions/{id}/events", get(events))
         .fallback(|| async { err(StatusCode::NOT_FOUND, "not found") });
     let base = Router::new()
@@ -414,6 +419,43 @@ async fn decide(
     } else {
         err(StatusCode::NOT_FOUND, format!("no open permission request `{request_id}`"))
     }
+}
+
+/// Compact the session's history now. Runs like a turn: `202`, then a
+/// `compacted` event and the session back to `idle` (or `error`).
+async fn compact(AxState(app): AxState<Shared>, UrlPath(id): UrlPath<String>) -> Response {
+    let s = match find(&app, &id) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if !s.try_start() {
+        return err(StatusCode::CONFLICT, "a turn is already running");
+    }
+    let too_short = {
+        let agent = s.agent.lock().await;
+        thor_core::compact::split_point(&agent.history, thor_core::compact::KEEP_EXCHANGES).is_none()
+    };
+    if too_short {
+        s.set_state(State::Idle);
+        return err(StatusCode::BAD_REQUEST, "the conversation is too short to compact");
+    }
+    let s2 = s.clone();
+    let task = tokio::spawn(async move {
+        let mut agent = s2.agent.lock().await;
+        let mut host = SessionHost(s2.clone());
+        let result = agent.compact(&mut host).await;
+        drop(agent);
+        match result {
+            Ok(_) => s2.set_state(State::Idle),
+            Err(message) => {
+                s2.emit(EventKind::Error { message });
+                s2.set_state(State::Error);
+            }
+        }
+        s2.save().await;
+    });
+    s.set_task(task.abort_handle());
+    StatusCode::ACCEPTED.into_response()
 }
 
 async fn stop(AxState(app): AxState<Shared>, UrlPath(id): UrlPath<String>) -> Response {

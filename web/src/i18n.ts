@@ -53,6 +53,9 @@ const en = {
   "sessions.endpointChanged": "endpoint → {endpoint}",
   "sessions.stoppedTurn": "Stopped.",
   "sessions.maxTurns": "Stopped after the maximum number of turns. Send a message to continue.",
+  "sessions.compacted": "context compacted ({strategy}) · {tokens} tokens → {messages} messages",
+  "sessions.subagentLabel": "Subagent activity: {task}",
+  "composer.tooShort": "The conversation is too short to compact yet.",
 
   "composer.label": "Message",
   "composer.placeholder": "Message thor. {key} to send.",
@@ -134,6 +137,9 @@ export type MessageKey = keyof typeof en;
 type Dict = Partial<Record<MessageKey, string>>;
 
 const ko: Dict = {
+  "sessions.compacted": "컨텍스트 압축됨 ({strategy}) · 토큰 {tokens}개 → 메시지 {messages}개",
+  "sessions.subagentLabel": "하위 에이전트 활동: {task}",
+  "composer.tooShort": "대화가 아직 짧아서 압축할 수 없습니다.",
   "nav.label": "주 메뉴",
   "nav.sessions": "세션",
   "nav.endpoints": "엔드포인트",
@@ -198,6 +204,9 @@ const ko: Dict = {
 };
 
 const ja: Dict = {
+  "sessions.compacted": "コンテキストを圧縮 ({strategy}) · {tokens} トークン → {messages} 件のメッセージ",
+  "sessions.subagentLabel": "サブエージェントの動作: {task}",
+  "composer.tooShort": "会話がまだ短いため圧縮できません。",
   "nav.label": "メインメニュー",
   "nav.sessions": "セッション",
   "nav.endpoints": "エンドポイント",

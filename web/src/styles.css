@@ -164,7 +164,7 @@ code, pre, .mono, .k { font-family: "Space Mono", ui-monospace, monospace; }
 .tool { font-size: 13px; color: var(--muted); display: flex; flex-direction: column; gap: 2px; }
 .tool li { display: grid; grid-template-columns: 64px minmax(0, 1fr) auto; gap: 12px; font-family: "Space Mono", monospace; }
 .tool b { color: var(--text); font-weight: 400; overflow-wrap: anywhere; }
-.tool li > span:last-child { text-align: right; }
+.tool li > span:last-of-type { text-align: right; }
 
 .ask {
   border: 1px solid var(--line); border-left: 3px solid var(--mirae-red); background: var(--raised);
@@ -199,6 +199,11 @@ code, pre, .mono, .k { font-family: "Space Mono", ui-monospace, monospace; }
 }
 .md-pre code { background: none; padding: 0; }
 .note { margin: 0; }
+.divider { margin: 4px 0; display: flex; align-items: center; gap: 12px; }
+.divider::before, .divider::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
+.tool li.has-sub { grid-template-rows: auto auto; }
+.tool .sub { grid-column: 2 / -1; font-size: 12px; padding-left: 12px; border-left: 1px solid var(--line); }
+.tool .sub li { grid-template-columns: 48px minmax(0, 1fr) auto; }
 .conn { margin: 0; padding: 6px 28px; border-top: 1px solid var(--line); }
 
 .comp { border-top: 1px solid var(--line); padding: 16px 28px 20px; display: flex; gap: 12px; align-items: flex-end; }
@@ -296,5 +301,5 @@ tbody tr:last-child td, tbody tr:last-child th { border-bottom: 0; }
   .sess-list .h6 { padding-left: 0; }
   .sess-list .sess a { padding-left: 0; padding-right: 0; }
   .tool li { grid-template-columns: 48px minmax(0, 1fr); }
-  .tool li > span:last-child { grid-column: 2; text-align: left; }
+  .tool li > span:last-of-type { grid-column: 2; text-align: left; }
 }

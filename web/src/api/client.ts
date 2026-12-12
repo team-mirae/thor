@@ -67,6 +67,7 @@ export const api = {
   decide: (id: string, requestId: string, decision: Decision) =>
     request<void>("POST", `${sid(id)}/permissions/${encodeURIComponent(requestId)}`, { decision }),
   stop: (id: string) => request<void>("POST", `${sid(id)}/stop`),
+  compact: (id: string) => request<void>("POST", `${sid(id)}/compact`),
   /** GET /readyz: true once the startup self-test has run (200), false on 503. */
   ready: async (): Promise<boolean> => {
     try {

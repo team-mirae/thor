@@ -37,7 +37,11 @@ pub struct Agent {
     pub history: Vec<Message>,
     /// Session totals.
     pub usage: Usage,
-    next_request: u64,
+    /// How older history is condensed when the context fills up.
+    pub compaction: crate::compact::Compaction,
+    /// Offer the `task` tool. False for subagents, so they cannot nest.
+    pub subagents: bool,
+    pub(crate) next_request: u64,
 }
 
 pub fn system_prompt(cwd: &std::path::Path) -> String {
@@ -56,7 +60,17 @@ pub fn system_prompt(cwd: &std::path::Path) -> String {
 
 impl Agent {
     pub fn new(http: reqwest::Client, endpoint: Endpoint, cwd: PathBuf, rules: Rules) -> Self {
-        Self { http, endpoint, cwd, rules, history: Vec::new(), usage: Usage::default(), next_request: 1 }
+        Self {
+            http,
+            endpoint,
+            cwd,
+            rules,
+            history: Vec::new(),
+            usage: Usage::default(),
+            compaction: crate::compact::Compaction::default(),
+            subagents: true,
+            next_request: 1,
+        }
     }
 
     /// Make the history valid after a turn was stopped part-way: every tool
@@ -101,10 +115,11 @@ impl Agent {
         self.repair();
         host.emit(EventKind::UserMessage { text: text.to_owned() });
         self.push_user(vec![Block::Text { text: text.to_owned() }]);
-        let specs = crate::tools::specs();
+        let specs = self.tool_specs();
         let system = system_prompt(&self.cwd);
 
         for _ in 0..MAX_TURNS {
+            self.auto_compact(host).await;
             let out = provider::stream_turn(&self.http, &self.endpoint, &system, &self.history, &specs, |s| {
                 host.emit(EventKind::TextDelta { text: s.to_owned() })
             })
@@ -138,17 +153,13 @@ impl Agent {
                 return Ok(StopReason::EndTurn);
             }
 
-            let mut results = Vec::new();
-            for (id, tool, input) in calls {
-                let r = self.call(&id, &tool, &input, host).await;
-                results.push(Block::ToolResult { tool_use_id: id, content: r.output, is_error: !r.ok });
-            }
+            let results = self.run_calls(calls, host).await;
             self.push_user(results);
         }
         Ok(StopReason::MaxTurns)
     }
 
-    async fn call(&mut self, id: &str, tool: &str, input: &serde_json::Value, host: &mut dyn Host) -> crate::tools::Outcome {
+    pub(crate) async fn call(&mut self, id: &str, tool: &str, input: &serde_json::Value, host: &mut dyn Host) -> crate::tools::Outcome {
         let summary = crate::tools::call_summary(tool, input);
         host.emit(EventKind::ToolCall {
             call_id: id.to_owned(),
@@ -211,7 +222,7 @@ mod tests {
     use crate::config::Protocol;
 
     fn agent() -> Agent {
-        let ep = Endpoint { name: "x".into(), base_url: "http://127.0.0.1:9".into(), protocol: Protocol::Anthropic, model: None, api_key_env: Some("THOR_TEST_NO_SUCH_KEY".into()) };
+        let ep = Endpoint { name: "x".into(), base_url: "http://127.0.0.1:9".into(), protocol: Protocol::Anthropic, model: None, api_key_env: Some("THOR_TEST_NO_SUCH_KEY".into()), context_window: None };
         Agent::new(reqwest::Client::new(), ep, std::env::temp_dir(), Rules::new(permissions::default_rules(), None).unwrap())
     }
 

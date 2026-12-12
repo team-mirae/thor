@@ -32,7 +32,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("esc", "Clear the line."),
     ("ctrl-u, ctrl-w", "Clear the line; delete the last word."),
     ("ctrl-j", "Start a new line in the message. Pasted text keeps its line breaks (shown as ↵)."),
-    ("ctrl-c", "While the agent is working: stop the turn. At the prompt: clear the line, or quit if it is empty."),
+    ("ctrl-c", "While the agent is working: stop the turn (the model is aborted, the session stays). At the prompt: clear the line. It never quits thor."),
     ("ctrl-d", "Quit when the line is empty."),
     ("permission prompts", "When the agent wants to run a command or edit a file that no rule allows: a = allow once, A = always allow (adds a rule), d = deny."),
 ];
@@ -63,11 +63,13 @@ pub struct Prompt<'h> {
     /// Index into `history` while recalling; `history.len()` means the live line.
     hist: usize,
     live: String,
+    /// Set by ctrl-c on an empty line: the hint explains how to leave instead.
+    pub notice: bool,
 }
 
 impl<'h> Prompt<'h> {
     pub fn new(history: &'h [String]) -> Self {
-        Prompt { buf: String::new(), sel: 0, history, hist: history.len(), live: String::new() }
+        Prompt { buf: String::new(), sel: 0, history, hist: history.len(), live: String::new(), notice: false }
     }
 
     fn menu(&self) -> Option<Vec<usize>> {
@@ -81,6 +83,7 @@ impl<'h> Prompt<'h> {
     fn edited(&mut self) -> Step {
         self.sel = 0;
         self.hist = self.history.len();
+        self.notice = false;
         Step::Edited
     }
 
@@ -88,11 +91,12 @@ impl<'h> Prompt<'h> {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {
             KeyCode::Char('c') if ctrl => {
-                if self.buf.is_empty() {
-                    return Step::Quit;
-                }
+                // Never quits: on an empty line it only says how to leave.
+                let empty = self.buf.is_empty();
                 self.buf.clear();
-                self.edited()
+                self.edited();
+                self.notice = empty;
+                Step::Edited
             }
             KeyCode::Char('d') if ctrl => {
                 if self.buf.is_empty() {
@@ -378,7 +382,12 @@ impl Screen {
         queue!(err, MoveTo(0, self.rows - 1), Clear(ClearType::CurrentLine))?;
         let shown = st.visible(cols.saturating_sub(4).max(8));
         if shown.is_empty() {
-            let hint = cut("message thor · / for commands · /help explains everything", cols.saturating_sub(4));
+            let hint = if st.notice {
+                "ctrl-c stops the agent but never quits · /quit or ctrl-d to leave"
+            } else {
+                "message thor · / for commands · /help explains everything"
+            };
+            let hint = cut(hint, cols.saturating_sub(4));
             write!(err, "{} {}", p.red("›"), p.dim(&hint))?;
             queue!(err, MoveTo(2, self.rows - 1))?;
         } else {
@@ -412,8 +421,8 @@ impl Drop for Screen {
     }
 }
 
-/// Read one prompt on the bottom row. Returns None to quit (ctrl-c or ctrl-d
-/// on an empty line). A sent message is echoed into the transcript.
+/// Read one prompt on the bottom row. Returns None to quit (ctrl-d on an
+/// empty line; ctrl-c never quits). A sent message is echoed into the transcript.
 pub fn read(p: Painter, history: &[String], sc: &mut Screen) -> std::io::Result<Option<String>> {
     let _raw = Raw::on()?;
     sc.cur = cursor::position()?;
@@ -526,7 +535,12 @@ mod tests {
         assert_eq!(st.key(ctrl('d')), Step::Ignored);
         assert_eq!(st.key(ctrl('c')), Step::Edited);
         assert!(st.buf.is_empty());
-        assert_eq!(st.key(ctrl('c')), Step::Quit);
+        assert_eq!(st.key(ctrl('c')), Step::Edited);
+        assert!(st.notice, "ctrl-c on an empty line explains how to leave");
+        assert_eq!(st.key(ctrl('c')), Step::Edited);
+        assert!(st.notice);
+        st.key(k(KeyCode::Char('x')));
+        assert!(!st.notice, "typing clears the notice");
         assert_eq!(Prompt::new(&[]).key(ctrl('d')), Step::Quit);
     }
 

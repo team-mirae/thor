@@ -199,6 +199,14 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
     let endpoint = cfg.pick(choice)?.clone();
 
     let interactive = std::io::stdin().is_terminal();
+    if interactive {
+        // Keep SIGINT registered for the whole session so ctrl-c only ever
+        // stops the running turn (each select below listens for it) and
+        // never kills thor, even between turns or inside a menu.
+        tokio::spawn(async {
+            while tokio::signal::ctrl_c().await.is_ok() {}
+        });
+    }
     let mut first = args.prompt.join(" ");
     if first.trim().is_empty() && !interactive {
         let mut s = String::new();
@@ -305,7 +313,8 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
         let stop = match outcome {
             None => {
                 agent.repair();
-                eprintln!("{}", p.dim("  stopped"));
+                // Overwrite the `^C` the terminal echoed.
+                eprintln!("\r\x1b[2K{}", p.dim("  stopped · the model was aborted; thor keeps running"));
                 Some(StopReason::Stopped)
             }
             Some(Ok(s)) => Some(s),
@@ -960,11 +969,14 @@ impl Cli {
             }
             return line;
         }
-        eprint!("{} ", self.p.red("›"));
-        let _ = std::io::stderr().flush();
-        tokio::select! {
-            l = self.next_line() => l.map(|s| s.trim_end_matches(['\n', '\r']).to_owned()),
-            _ = tokio::signal::ctrl_c() => { eprintln!(); None }
+        loop {
+            eprint!("{} ", self.p.red("›"));
+            let _ = std::io::stderr().flush();
+            // ctrl-c never quits: drop the line and prompt again.
+            tokio::select! {
+                l = self.next_line() => return l.map(|s| s.trim_end_matches(['\n', '\r']).to_owned()),
+                _ = tokio::signal::ctrl_c() => eprintln!("{}", self.p.dim("  ctrl-c never quits · /quit or ctrl-d to leave")),
+            }
         }
     }
 

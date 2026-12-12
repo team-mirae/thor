@@ -1,9 +1,9 @@
-//! The interactive prompt: a one-line editor drawn inline on stderr, with a
-//! live `/` command menu and a hint line underneath, so the keys and commands
-//! are on screen instead of in the docs.
+//! The interactive screen: the mascot at the top, the transcript scrolling
+//! above a prompt pinned to the bottom row, and a `/` menu that opens above the
+//! prompt with every matching command while one is being typed.
 
 use crate::auth_ui::Raw;
-use crossterm::cursor::{MoveToColumn, MoveUp};
+use crossterm::cursor::{self, MoveTo, RestorePosition, SavePosition};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::queue;
 use crossterm::terminal::{self, Clear, ClearType};
@@ -19,7 +19,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("setup", "", "Add a provider step by step: Anthropic, OpenAI, OpenRouter, Gemini, Groq, Mistral, xAI, DeepSeek, Ollama or a custom URL. Writes the operator config and switches to it."),
     ("compact", "", "Replace older messages with a summary so the conversation fits the model's context window. Also happens on its own near the limit."),
     ("clear", "", "Forget this session's messages. The endpoint, model and settings stay."),
-    ("help", "", "Print this whole panel into the conversation so it stays in your scrollback."),
+    ("status", "", "Show the endpoint, model, where the API key comes from, directory, session, tokens, compaction, sandbox, permissions and MCP servers."),
+    ("help", "", "Explain every command and key, printed into the conversation."),
     ("quit", "", "Leave thor. The session is saved; the status line shows how to resume it. Also /exit."),
 ];
 
@@ -193,159 +194,260 @@ impl<'h> Prompt<'h> {
         std::iter::once('…').chain(out.into_iter().rev()).collect()
     }
 
-    /// Everything shown under the input: status, commands, keys. While a
-    /// command is being typed the commands come first, filtered, with the
-    /// one Enter would run highlighted.
-    pub fn panel(&self, p: Painter, status: &[(String, String)], cols: usize) -> Vec<String> {
-        let mut out = Vec::new();
-        let typing = self.matches();
-        let commands = |out: &mut Vec<String>| {
-            out.push(p.bold("  Commands") + &p.dim(" · type / to filter · ↑↓ choose · enter run · tab add an argument"));
-            let shown: Vec<usize> = typing.clone().unwrap_or_else(|| (0..COMMANDS.len()).collect());
-            if shown.is_empty() {
-                out.push(p.red("    no command starts with that · enter sends it as a message"));
-            }
-            let sel = self.sel.min(shown.len().saturating_sub(1));
-            for (i, &c) in shown.iter().enumerate() {
-                let (name, arg, desc) = COMMANDS[c];
-                let label = if arg.is_empty() { format!("/{name}") } else { format!("/{name} {arg}") };
-                let on = typing.is_some() && i == sel;
-                let mark = if on { p.red("›") } else { " ".into() };
-                let head = format!("  {mark} {}", if on { p.bold(&format!("{label:<18}")) } else { format!("{label:<18}") });
-                out.extend(wrap(&head, 4 + 18, desc, cols, |t| if on { t.to_owned() } else { p.dim(t) }));
-            }
-        };
-        if typing.is_some() {
-            commands(&mut out);
-            out.push(String::new());
+    /// The `/` menu: one row per matching command, the one Enter would run
+    /// marked. Empty when no command is being typed. Rows fit in `cols`.
+    pub fn menu_rows(&self, p: Painter, cols: usize) -> Vec<String> {
+        let Some(shown) = self.matches() else { return Vec::new() };
+        if shown.is_empty() {
+            return vec![p.dim(&cut("  no command starts with that · enter sends it as a message", cols))];
         }
-        out.push(p.bold("  Status"));
-        for (k, v) in status {
-            out.extend(wrap(&format!("    {k:<12}"), 16, v, cols, |t| t.to_owned()));
-        }
-        if typing.is_none() {
-            out.push(String::new());
-            commands(&mut out);
-        }
-        out.push(String::new());
-        out.push(p.bold("  Keys"));
-        for (k, v) in KEYS {
-            out.extend(wrap(&format!("    {k:<20}"), 24, v, cols, |t| p.dim(t)));
-        }
-        out
+        let sel = self.sel.min(shown.len() - 1);
+        shown
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| {
+                let (name, args, desc) = COMMANDS[c];
+                let label = if args.is_empty() { format!("/{name}") } else { format!("/{name} {args}") };
+                let label = format!("{label:<LABEL_W$}");
+                let desc = cut(first_sentence(desc), cols.saturating_sub(LABEL_W + 4));
+                if i == sel {
+                    format!("{} {}  {}", p.red("›"), p.bold(&label), desc)
+                } else {
+                    format!("  {}  {}", label, p.dim(&desc))
+                }
+            })
+            .collect()
     }
 }
 
-/// `head` (already painted, `head_w` columns wide) followed by `body` wrapped
-/// at word boundaries to `cols`, continuation lines indented under the body.
-pub fn wrap(head: &str, head_w: usize, body: &str, cols: usize, paint: impl Fn(&str) -> String) -> Vec<String> {
-    let room = cols.saturating_sub(head_w).max(20);
-    let mut lines: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for word in body.split(' ') {
-        let w = word.width();
-        if !cur.is_empty() && cur.width() + 1 + w > room {
-            lines.push(std::mem::take(&mut cur));
-        }
-        // A single word longer than the room is split by width.
-        let mut word = word;
-        while word.width() > room {
-            let mut cut = 0;
-            let mut cw = 0;
-            for (i, c) in word.char_indices() {
-                let x = c.width().unwrap_or(0);
-                if cw + x > room {
-                    break;
-                }
-                cw += x;
-                cut = i + c.len_utf8();
-            }
-            lines.push(word[..cut].to_owned());
-            word = &word[cut..];
-        }
-        if !cur.is_empty() {
-            cur.push(' ');
-        }
-        cur.push_str(word);
+/// Width of the command column in the menu.
+const LABEL_W: usize = 18;
+
+fn first_sentence(s: &str) -> &str {
+    s.find(". ").map(|i| &s[..i]).unwrap_or(s.trim_end_matches('.'))
+}
+
+/// Cut `s` to `cols` columns, ending in `…` if anything was dropped.
+fn cut(s: &str, cols: usize) -> String {
+    if s.width() <= cols {
+        return s.to_owned();
     }
-    lines.push(cur);
-    lines
-        .iter()
-        .enumerate()
-        .map(|(i, l)| if i == 0 { format!("{head}{}", paint(l)) } else { format!("{}{}", " ".repeat(head_w), paint(l)) })
+    let mut out = String::new();
+    let mut w = 0;
+    for c in s.chars() {
+        let cw = c.width().unwrap_or(0);
+        if w + cw + 1 > cols {
+            break;
+        }
+        w += cw;
+        out.push(c);
+    }
+    out.push('…');
+    out
+}
+
+/// The mascot: the thor hammer with a face, Mirae red head on a short handle.
+/// Each row is (painted text, width in columns).
+pub fn mascot(p: Painter) -> Vec<(String, usize)> {
+    let r = |s: &str| p.red(s);
+    vec![
+        (r("▗▄▄▄▄▄▄▄▄▄▄▄▖"), 13),
+        (format!("{}  {}     {}  {}", r("▐"), p.bold("●"), p.bold("●"), r("▌")), 13),
+        (format!("{}    {}    {}", r("▐"), p.bold("╰─╯"), r("▌")), 13),
+        (r("▝▀▀▀▀▜█▛▀▀▀▀▘"), 13),
+        ("     ▐█▌".to_owned(), 8),
+        ("     ▐█▌".to_owned(), 8),
+        ("     ▝▀▘".to_owned(), 8),
+    ]
+}
+
+/// The splash at the top of the screen: the mascot with `info` beside it.
+pub fn splash(p: Painter, info: &[String]) -> Vec<String> {
+    let art = mascot(p);
+    (0..art.len().max(info.len()))
+        .map(|i| {
+            let (a, w) = art.get(i).cloned().unwrap_or_default();
+            let text = info.get(i).map(String::as_str).unwrap_or("");
+            format!("  {a}{}{text}", " ".repeat(16 - w))
+        })
         .collect()
 }
 
-/// Draws the prompt block. The cursor is kept on the input line, after the text.
-struct Block {
-    below: u16,
+/// Rows to scroll the transcript up so `grow` more rows can be taken from the
+/// bottom of the scroll region, given the last row of the region and the row
+/// the transcript cursor is on (rows below it are empty). Returns the scroll
+/// and the cursor row afterwards.
+fn plan_grow(region_bottom: u16, cursor_row: u16, grow: u16) -> (u16, u16) {
+    let free = region_bottom.saturating_sub(cursor_row);
+    let scroll = grow.saturating_sub(free);
+    (scroll, cursor_row.saturating_sub(scroll))
 }
 
-impl Block {
-    fn draw(&mut self, p: Painter, input: &str, below: &[String]) {
-        let mut err = std::io::stderr();
-        let _ = queue!(err, MoveToColumn(0), Clear(ClearType::FromCursorDown));
-        let _ = write!(err, "{} {input}", p.red("›"));
-        for l in below {
-            let _ = write!(err, "\r\n{l}");
+/// The full-screen layout. The transcript scrolls in a terminal scroll region
+/// above the last row, which holds the prompt; while the `/` menu is open it
+/// borrows rows from the bottom of the region. Output written by anything
+/// else lands in the region as usual. Dropping it gives the screen back.
+pub struct Screen {
+    rows: u16,
+    /// Rows above the prompt taken for the menu.
+    reserved: u16,
+    /// Where the transcript continues (column, row).
+    cur: (u16, u16),
+}
+
+impl Screen {
+    /// Clear the screen (old contents scroll into the scrollback) and draw
+    /// `top` at the top. Fails on a terminal too small to be useful.
+    pub fn enter(top: &[String]) -> std::io::Result<Screen> {
+        let (_, rows) = terminal::size()?;
+        if rows < 12 {
+            return Err(std::io::Error::other("terminal too small"));
         }
-        if !below.is_empty() {
-            let _ = queue!(err, MoveUp(below.len() as u16));
-        }
-        let _ = queue!(err, MoveToColumn((2 + input.width()) as u16));
-        let _ = err.flush();
-        self.below = below.len() as u16;
-    }
-
-    /// Leave the input line as typed, drop the lines under it, end the line.
-    fn finish(&self) {
         let mut err = std::io::stderr();
-        let _ = queue!(err, Clear(ClearType::FromCursorDown));
-        let _ = write!(err, "\r\n");
+        queue!(err, MoveTo(0, rows - 1))?;
+        write!(err, "{}", "\n".repeat(rows as usize))?;
+        let sc = Screen { rows, reserved: 0, cur: (0, 0) };
+        sc.set_region(&mut err)?;
+        queue!(err, MoveTo(0, 0))?;
+        for l in top {
+            write!(err, "{l}\r\n")?;
+        }
+        write!(err, "\r\n")?;
+        err.flush()?;
+        Ok(sc)
+    }
+
+    /// Last row of the scroll region (0-based).
+    fn region_bottom(&self) -> u16 {
+        self.rows - 2 - self.reserved
+    }
+
+    /// Set the region; this moves the cursor home, so callers move it after.
+    fn set_region(&self, w: &mut impl Write) -> std::io::Result<()> {
+        write!(w, "\x1b[1;{}r", self.region_bottom() + 1)
+    }
+
+    /// Take or give back rows so the menu has exactly `want`.
+    fn reserve(&mut self, w: &mut impl Write, want: u16) -> std::io::Result<()> {
+        let want = want.min(self.rows.saturating_sub(4));
+        if want > self.reserved {
+            let (scroll, row) = plan_grow(self.region_bottom(), self.cur.1, want - self.reserved);
+            if scroll > 0 {
+                queue!(w, MoveTo(0, self.region_bottom()))?;
+                write!(w, "{}", "\n".repeat(scroll as usize))?;
+                self.cur.1 = row;
+            }
+            self.reserved = want;
+            self.set_region(w)?;
+        } else if want < self.reserved {
+            let old_top = self.rows - 1 - self.reserved;
+            self.reserved = want;
+            self.set_region(w)?;
+            for r in old_top..self.rows - 1 - self.reserved {
+                queue!(w, MoveTo(0, r), Clear(ClearType::CurrentLine))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn resize(&mut self, w: &mut impl Write, rows: u16) -> std::io::Result<()> {
+        self.rows = rows.max(4);
+        self.reserved = self.reserved.min(self.rows.saturating_sub(4));
+        self.cur.1 = self.cur.1.min(self.region_bottom());
+        self.set_region(w)
+    }
+
+    /// Draw the menu and the prompt line, leaving the cursor after the text.
+    fn draw(&mut self, p: Painter, st: &Prompt) -> std::io::Result<()> {
+        let mut err = std::io::stderr();
+        let cols = terminal::size().map(|(c, _)| c as usize).unwrap_or(80).max(20);
+        let mut rows = st.menu_rows(p, cols - 1);
+        let cap = (self.rows / 2).max(1) as usize;
+        if rows.len() > cap {
+            // Keep the highlighted row in view.
+            let sel = rows.iter().position(|r| r.contains('›')).unwrap_or(0);
+            let start = sel.saturating_sub(cap - 1);
+            rows = rows[start..start + cap].to_vec();
+        }
+        self.reserve(&mut err, rows.len() as u16)?;
+        let top = self.rows - 1 - self.reserved;
+        for (i, r) in rows.iter().enumerate() {
+            queue!(err, MoveTo(0, top + i as u16), Clear(ClearType::CurrentLine))?;
+            write!(err, "{r}")?;
+        }
+        queue!(err, MoveTo(0, self.rows - 1), Clear(ClearType::CurrentLine))?;
+        let shown = st.visible(cols.saturating_sub(4).max(8));
+        if shown.is_empty() {
+            let hint = cut("message thor · / for commands · /help explains everything", cols.saturating_sub(4));
+            write!(err, "{} {}", p.red("›"), p.dim(&hint))?;
+            queue!(err, MoveTo(2, self.rows - 1))?;
+        } else {
+            write!(err, "{} {shown}", p.red("›"))?;
+        }
+        err.flush()
+    }
+
+    /// Close the menu, leave a dim `›` on the prompt row and put the cursor
+    /// back where the transcript continues.
+    fn release(&mut self, p: Painter) -> std::io::Result<()> {
+        let mut err = std::io::stderr();
+        self.reserve(&mut err, 0)?;
+        queue!(err, MoveTo(0, self.rows - 1), Clear(ClearType::CurrentLine))?;
+        write!(err, "{}", p.dim("›"))?;
+        queue!(err, MoveTo(self.cur.0, self.cur.1))?;
+        if self.cur.0 > 0 {
+            write!(err, "\r\n")?;
+        }
+        err.flush()
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        let mut err = std::io::stderr();
+        let _ = queue!(err, SavePosition);
+        let _ = write!(err, "\x1b[r");
+        let _ = queue!(err, RestorePosition, Clear(ClearType::FromCursorDown));
         let _ = err.flush();
     }
 }
 
-/// Panel lines that fit the window. If some don't, the last line says how
-/// many are missing and how to see them, rather than dropping them silently.
-fn fitted(p: Painter, st: &Prompt, status: &[(String, String)]) -> Vec<String> {
-    let (cols, rows) = terminal::size().map(|(c, r)| (c as usize, r as usize)).unwrap_or((80, 24));
-    let mut lines = st.panel(p, status, cols.saturating_sub(1).max(30));
-    let room = rows.saturating_sub(2).max(3);
-    if lines.len() > room {
-        let hidden = lines.len() - (room - 1);
-        lines.truncate(room - 1);
-        lines.push(p.red(&format!("  {hidden} more lines below don't fit this window · make it taller, or type /help to print everything")));
-    }
-    lines
-}
-
-/// Read one prompt. Returns None to quit (ctrl-c or ctrl-d on an empty line).
-pub fn read(p: Painter, history: &[String], status: &[(String, String)]) -> std::io::Result<Option<String>> {
+/// Read one prompt on the bottom row. Returns None to quit (ctrl-c or ctrl-d
+/// on an empty line). A sent message is echoed into the transcript.
+pub fn read(p: Painter, history: &[String], sc: &mut Screen) -> std::io::Result<Option<String>> {
     let _raw = Raw::on()?;
+    sc.cur = cursor::position()?;
+    if let Ok((_, rows)) = terminal::size()
+        && rows != sc.rows
+    {
+        sc.resize(&mut std::io::stderr(), rows)?;
+    }
     let mut st = Prompt::new(history);
-    let mut block = Block { below: 0 };
-    let room = || terminal::size().map(|(c, _)| c as usize).unwrap_or(80).saturating_sub(4).max(8);
-    block.draw(p, &st.visible(room()), &fitted(p, &st, status));
+    sc.draw(p, &st)?;
     loop {
         let step = match event::read()? {
             Event::Key(k) if k.kind == KeyEventKind::Release => continue,
             Event::Key(k) => st.key(k),
             Event::Paste(s) => st.paste(&s),
-            Event::Resize(..) => Step::Edited,
+            Event::Resize(_, rows) => {
+                sc.resize(&mut std::io::stderr(), rows)?;
+                Step::Edited
+            }
             _ => continue,
         };
         match step {
-            Step::Edited => block.draw(p, &st.visible(room()), &fitted(p, &st, status)),
+            Step::Edited => sc.draw(p, &st)?,
             Step::Ignored => {}
             Step::Submit(text) => {
-                block.draw(p, &Prompt { buf: text.clone(), ..Prompt::new(history) }.visible(room()), &[]);
-                block.finish();
+                sc.release(p)?;
+                let mut err = std::io::stderr();
+                let body = text.replace('\n', "\r\n  ");
+                write!(err, "{} {}\r\n", p.red("›"), p.bold(&body))?;
+                err.flush()?;
                 return Ok(Some(text));
             }
             Step::Quit => {
-                block.draw(p, "", &[]);
-                block.finish();
+                sc.release(p)?;
                 return Ok(None);
             }
         }
@@ -444,32 +546,42 @@ mod tests {
     }
 
     #[test]
-    fn wrap_keeps_every_word() {
-        let body = "one two three four five six seven eight nine ten";
-        let lines = wrap("> ", 2, body, 22, |t| t.to_owned());
-        assert!(lines.len() > 1);
-        assert!(lines.iter().all(|l| l.width() <= 22));
-        assert!(lines[1].starts_with("  "));
-        let joined: Vec<&str> = lines.iter().flat_map(|l| l.split_whitespace()).filter(|w| *w != ">").collect();
-        assert_eq!(joined.join(" "), body);
+    fn menu_shows_matching_commands_only_while_typing_one() {
+        let p = Painter::detect(false);
+        assert!(Prompt::new(&[]).menu_rows(p, 80).is_empty());
+        assert_eq!(typed(&[], "/").menu_rows(p, 80).len(), COMMANDS.len());
+        let rows = typed(&[], "/mo").menu_rows(p, 80);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].starts_with("› /models [ID]"));
+        assert!(rows.iter().all(|r| r.width() <= 80));
+        assert!(typed(&[], "/zz").menu_rows(p, 80)[0].contains("no command"));
+        assert!(typed(&[], "/models x").menu_rows(p, 80).is_empty());
     }
 
     #[test]
-    fn panel_shows_everything_and_filters_on_slash() {
+    fn splash_puts_info_beside_the_mascot() {
         let p = Painter::detect(false);
-        let status = vec![("endpoint".to_string(), "zima".to_string())];
-        let all = Prompt::new(&[]).panel(p, &status, 200).join("\n");
-        for (name, _, _) in COMMANDS {
-            assert!(all.contains(&format!("/{name}")), "{name}");
-        }
-        for (k, _) in KEYS {
-            assert!(all.contains(k), "{k}");
-        }
-        assert!(all.contains("zima"));
-        let st = typed(&[], "/mo");
-        let some = st.panel(p, &status, 200);
-        assert!(some[1].contains("/models"));
-        assert!(!some.join("\n").contains("/providers"));
-        assert!(some.join("\n").contains("zima"));
+        let s = splash(p, &["thor 0.0.1".into()]);
+        assert_eq!(s.len(), mascot(p).len());
+        assert!(s[0].ends_with("thor 0.0.1"));
+        assert_eq!(s[0].find("thor"), Some(2 + 16 + "▗▄▄▄▄▄▄▄▄▄▄▄▖".len() - 13));
+    }
+
+    #[test]
+    fn growing_the_menu_uses_empty_rows_before_scrolling() {
+        // Region ends on row 20; cursor on row 5: plenty of room, no scroll.
+        assert_eq!(plan_grow(20, 5, 6), (0, 5));
+        // Cursor on the last row: scroll by the whole amount.
+        assert_eq!(plan_grow(20, 20, 6), (6, 14));
+        // Two free rows: scroll the rest.
+        assert_eq!(plan_grow(20, 18, 6), (4, 14));
+    }
+
+    #[test]
+    fn cut_fits_and_marks() {
+        assert_eq!(cut("abc", 3), "abc");
+        assert_eq!(cut("abcdef", 4), "abc…");
+        assert_eq!(first_sentence("One. Two."), "One");
+        assert_eq!(first_sentence("Only one."), "Only one");
     }
 }

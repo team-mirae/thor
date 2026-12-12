@@ -219,8 +219,13 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
     };
     agent.session_id = id.clone();
 
-    header(p, &agent, &id);
+    let full = interactive && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    let screen = if full { prompt_ui::Screen::enter(&prompt_ui::splash(p, &splash_info(p, &agent, &id))).ok() } else { None };
+    if screen.is_none() {
+        header(p, &agent, &id);
+    }
     let mut host = Cli::new(p, interactive);
+    host.screen = screen;
     agent.mcp = start_mcp(&cfg, &agent.cwd, &mut host).await?;
     if interactive && agent.endpoint.key_required && agent.endpoint.api_key().is_none() {
         eprintln!("{}", p.dim(&format!("  no API key for {} · /auth to set one", agent.endpoint.name)));
@@ -231,7 +236,7 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
         let text = match next.take() {
             Some(t) => t,
             None if !interactive => break,
-            None => match host.read_prompt(&status_lines(&agent, Some(&cfg_path))).await {
+            None => match host.read_prompt().await {
                 Some(t) if t.trim().is_empty() => continue,
                 Some(t) => t,
                 None => break,
@@ -263,6 +268,14 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
                 }
                 ("providers" | "provider", None) if host.can_take_over() => {
                     providers_menu(p, &mut cfg, &cfg_path, &mut agent).await;
+                    continue;
+                }
+                ("help", None) => {
+                    print_help(p);
+                    continue;
+                }
+                ("status", None) => {
+                    print_status(p, &status_lines(&agent, Some(&cfg_path)));
                     continue;
                 }
                 ("models" | "model", arg) => {
@@ -648,6 +661,71 @@ fn header(p: Painter, agent: &Agent, id: &str) {
     );
 }
 
+/// Beside the mascot: version, endpoint, model, directory, session, and how
+/// to get started.
+fn splash_info(p: Painter, agent: &Agent, id: &str) -> Vec<String> {
+    let ep = &agent.endpoint;
+    vec![
+        String::new(),
+        format!("{} {}", p.red(&p.bold("thor")), p.dim(env!("CARGO_PKG_VERSION"))),
+        format!("{} {}", ep.name, p.dim(&format!("· {} · {}", ep.model(), ep.base_url))),
+        p.dim(&format!("{} · session {id}", tilde(&agent.cwd))),
+        String::new(),
+        format!("type a message, or {} for commands", p.bold("/")),
+        p.dim("/help explains every command and key · /status shows the session"),
+    ]
+}
+
+/// `/help`: every command and key, with what it does.
+fn print_help(p: Painter) {
+    let cols = crossterm::terminal::size().map(|(c, _)| c as usize).unwrap_or(80);
+    eprintln!("{}", p.bold("  commands"));
+    for (name, args, desc) in prompt_ui::COMMANDS {
+        let label = if args.is_empty() { format!("/{name}") } else { format!("/{name} {args}") };
+        help_row(p, &label, desc, cols);
+    }
+    eprintln!("{}", p.bold("  keys"));
+    for (k, desc) in prompt_ui::KEYS {
+        help_row(p, k, desc, cols);
+    }
+}
+
+/// One `/help` row: the label in a fixed column, the description wrapped
+/// at word boundaries with continuation lines indented under it.
+fn help_row(p: Painter, label: &str, desc: &str, cols: usize) {
+    const INDENT: usize = 4 + 18 + 2;
+    for (i, line) in wrap_words(desc, cols.saturating_sub(INDENT + 1).max(20)).iter().enumerate() {
+        let head = if i == 0 { format!("    {label:<18}  ") } else { " ".repeat(INDENT) };
+        eprintln!("{head}{}", p.dim(line));
+    }
+}
+
+/// Split text into lines of at most `width` columns at spaces. A word longer
+/// than the width gets a line of its own.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthStr;
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    for word in text.split(' ') {
+        if !cur.is_empty() && cur.width() + 1 + word.width() > width {
+            lines.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(word);
+    }
+    lines.push(cur);
+    lines
+}
+
+/// `/status`: the rows from `status_lines`.
+fn print_status(p: Painter, rows: &[(String, String)]) {
+    for (k, v) in rows {
+        eprintln!("    {k:<12}  {}", p.dim(v));
+    }
+}
+
 fn footer(p: Painter, agent: &Agent, id: &str, started: Instant) {
     let s = started.elapsed().as_secs();
     eprintln!(
@@ -806,6 +884,8 @@ struct Cli {
     waiting: bool,
     /// Model text is mid-line on stdout.
     text_open: bool,
+    /// The full-screen layout, on an interactive terminal.
+    screen: Option<prompt_ui::Screen>,
     /// Description of each running `task` call, by call id.
     tasks: std::collections::HashMap<String, String>,
     /// Prompts sent this run, for up/down recall.
@@ -827,7 +907,7 @@ impl Cli {
                 }
             });
         }
-        Self { p, interactive, lines, want, waiting: false, text_open: false, tasks: Default::default(), history: Vec::new() }
+        Self { p, interactive, lines, want, waiting: false, text_open: false, screen: None, tasks: Default::default(), history: Vec::new() }
     }
 
     async fn next_line(&mut self) -> Option<String> {
@@ -862,20 +942,21 @@ impl Cli {
         matches!(answer.trim(), "y" | "yes")
     }
 
-    async fn read_prompt(&mut self, status: &[(String, String)]) -> Option<String> {
-        if self.can_take_over() && std::io::stdin().is_terminal() {
+    async fn read_prompt(&mut self) -> Option<String> {
+        if let Some(sc) = self.screen.as_mut().filter(|_| self.interactive && !self.waiting) {
             let (p, hist) = (self.p, self.history.clone());
-            let line = match tokio::task::block_in_place(|| prompt_ui::read(p, &hist, status)) {
+            let line = match tokio::task::block_in_place(|| prompt_ui::read(p, &hist, sc)) {
                 Ok(l) => l,
                 Err(e) => {
                     eprintln!("{} {e}", p.red("error:"));
                     None
                 }
             };
-            if let Some(l) = &line {
-                if !l.trim().is_empty() && self.history.last() != Some(l) {
-                    self.history.push(l.clone());
-                }
+            if let Some(l) = &line
+                && !l.trim().is_empty()
+                && self.history.last() != Some(l)
+            {
+                self.history.push(l.clone());
             }
             return line;
         }
@@ -1042,6 +1123,15 @@ fn one_line(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrap_words_keeps_lines_within_width() {
+        let lines = wrap_words("one two three four five six seven", 10);
+        assert_eq!(lines, ["one two", "three four", "five six", "seven"]);
+        assert!(lines.iter().all(|l| l.len() <= 10));
+        assert_eq!(wrap_words("short", 10), ["short"]);
+        assert_eq!(wrap_words("abcdefghijkl x", 5), ["abcdefghijkl", "x"]);
+    }
 
     #[test]
     fn groups_thousands() {

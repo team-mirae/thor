@@ -4,7 +4,6 @@ pub mod agent;
 pub mod auth;
 pub mod compact;
 pub mod config;
-pub mod defense;
 pub mod events;
 pub mod hooks;
 pub mod instructions;

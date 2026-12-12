@@ -1,0 +1,5 @@
+thor 0.0.2 · endpoint mock · http://mock-model:8000/v1 · ~/app · session 94212182
+  bash  cargo test --workspace 2>&1 | tail -5
+        defense ● UNSAFE uploads to a host you did not name (other_host 60%) · typesafe (jev-latest) · 933 tok · 186 ms
+        exit 0
+100 in · 20 out · 00:00:01 · resume with thor --resume 94212182

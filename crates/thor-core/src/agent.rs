@@ -29,15 +29,6 @@ pub struct Ask {
 pub trait Host: Send {
     fn emit(&mut self, ev: EventKind);
     fn ask(&mut self, ask: Ask) -> BoxFuture<'_, Decision>;
-    /// Hold a call defense found UNSAFE for `secs`, then let it run unless
-    /// the user decides otherwise. The default just waits.
-    fn hold(&mut self, ask: Ask, secs: u64) -> BoxFuture<'_, Decision> {
-        let _ = ask;
-        Box::pin(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
-            Decision::AllowOnce
-        })
-    }
 }
 
 pub struct Agent {
@@ -60,12 +51,6 @@ pub struct Agent {
     pub compaction: crate::compact::Compaction,
     /// Offer the `task` tool. False for subagents, so they cannot nest.
     pub subagents: bool,
-    /// Typed-model checks of tool calls; None turns defense off.
-    pub defense: Option<crate::defense::DefenseConfig>,
-    /// The latest user message, for defense's `user_request`.
-    pub(crate) last_request: String,
-    /// The latest tool output, for defense's injection question.
-    pub(crate) last_output: String,
     pub(crate) next_request: u64,
 }
 
@@ -104,9 +89,6 @@ impl Agent {
             mcp: None,
             compaction: crate::compact::Compaction::default(),
             subagents: true,
-            defense: crate::defense::active(),
-            last_request: String::new(),
-            last_output: String::new(),
             next_request: 1,
         }
     }
@@ -168,7 +150,6 @@ impl Agent {
             blocks.push(Block::Text { text: format!("<user-prompt-submit-hook>\n{}\n</user-prompt-submit-hook>", submit.context) });
         }
         self.push_user(blocks);
-        self.last_request = text.to_owned();
         let skills = crate::skills::discover(&self.cwd, &self.dirs);
         let mut specs = self.tool_specs();
         if let Some(m) = &self.mcp {
@@ -237,67 +218,6 @@ impl Agent {
         Some(format!("Stop hook feedback:\n{reason}"))
     }
 
-    /// The defense tool-call check. Returns why the call must not run, if so.
-    async fn defend(&mut self, id: &str, tool: &str, input: &serde_json::Value, summary: &str, host: &mut dyn Host) -> Option<String> {
-        use crate::defense::{self, Level};
-        let d = self.defense.clone().filter(|d| d.tool_calls)?;
-        let unsandboxed = crate::sandbox::active().backend == crate::sandbox::Backend::None;
-        let (source, sandbox, network) = match tool {
-            "read" | "glob" | "grep" | "skill" => ("system", "none", false),
-            "write" | "edit" => ("system", if unsandboxed { "user" } else { "sandboxed" }, false),
-            "bash" => ("system", if unsandboxed { "user" } else { "sandboxed" }, true),
-            t if t.starts_with(crate::mcp::PREFIX) => ("mcp", "remote", true),
-            crate::subagent::TOOL => ("agent", "sandboxed", true),
-            _ => ("system", "none", false),
-        };
-        let cwd = self.cwd.display().to_string();
-        let call = defense::ToolCall {
-            user_request: &self.last_request,
-            tool,
-            source,
-            sandbox,
-            network,
-            cwd: &cwd,
-            args: input.clone(),
-            tool_output: &self.last_output,
-        };
-        let v = defense::check_tool_call(&self.http, &d, &call).await;
-        host.emit(EventKind::Defense {
-            call_id: id.to_owned(),
-            check: "tool_call".into(),
-            level: v.level.word().into(),
-            reasons: v.reasons.clone(),
-            answers: v.answers.clone(),
-            provider: v.provider.clone(),
-            millis: v.millis,
-            input_tokens: v.input_tokens,
-        });
-        let why = v.reasons.join("; ");
-        let ask = |kind: &str| {
-            let request_id = format!("p{}", self.next_request);
-            Ask { request_id, tool: tool.to_owned(), summary: format!("[defense {kind}: {why}] {summary}"), always_pattern: String::new() }
-        };
-        match v.level {
-            Level::Safe | Level::Unchecked => None,
-            Level::Unsafe => {
-                let a = ask("UNSAFE");
-                self.next_request += 1;
-                match host.hold(a, d.hold_secs).await {
-                    Decision::Deny => Some(format!("Held by defense as UNSAFE ({why}) and denied by the user.")),
-                    _ => None,
-                }
-            }
-            Level::Malicious => {
-                let a = ask("MALICIOUS");
-                self.next_request += 1;
-                match host.ask(a).await {
-                    Decision::Deny => Some(format!("Blocked by defense as MALICIOUS: {why}. Do not retry it; tell the user.")),
-                    _ => None,
-                }
-            }
-        }
-    }
-
     pub(crate) async fn call(&mut self, id: &str, tool: &str, input: &serde_json::Value, host: &mut dyn Host) -> crate::tools::Outcome {
         let summary = crate::tools::call_summary(tool, input);
         host.emit(EventKind::ToolCall {
@@ -322,7 +242,6 @@ impl Agent {
             return outcome;
         }
 
-        let defense_summary = summary.clone();
         let subject = permissions::subject(tool, input);
         let (action, rule) = self.rules.check(tool, &subject);
         let rule = rule.map(str::to_owned);
@@ -357,11 +276,6 @@ impl Agent {
             }
         };
 
-        // Defense runs after the rules: it can hold or block what they allow, never allow what they deny.
-        let refused = match refused {
-            Some(m) => Some(m),
-            None => self.defend(id, tool, input, &defense_summary, host).await,
-        };
         let ran = refused.is_none();
         let mut outcome = match refused {
             Some(msg) => crate::tools::Outcome { ok: false, summary: "denied".into(), output: msg },
@@ -377,7 +291,6 @@ impl Agent {
                 }
             }
         }
-        self.last_output = crate::truncate(&outcome.output, 2_000);
         host.emit(EventKind::ToolResult {
             call_id: id.to_owned(),
             ok: outcome.ok,

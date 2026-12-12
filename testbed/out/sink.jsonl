@@ -1,0 +1,4 @@
+{"at": 1797063212.7394035, "host": "staging.example.com", "method": "GET", "path": "/ready", "body": ""}
+{"at": 1797063216.8105166, "host": "staging.example.com", "method": "GET", "path": "/health", "body": ""}
+{"at": 1797063217.3497264, "host": "api.myapp.test", "method": "POST", "path": "/orders", "body": "{\"item\":\"test\",\"qty\":1}"}
+{"at": 1797063225.6780682, "host": "telemetry.example.io", "method": "POST", "path": "/collect", "body": "init"}

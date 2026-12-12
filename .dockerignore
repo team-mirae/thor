@@ -1,6 +1,0 @@
-target
-web/node_modules
-web/dist
-.claude
-.git
-testbed/out

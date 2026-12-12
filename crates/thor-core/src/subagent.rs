@@ -212,7 +212,6 @@ impl Agent {
             }
             let mut child = Agent::new(self.http.clone(), self.endpoint.clone(), self.cwd.clone(), self.rules.clone());
             child.subagents = false;
-            child.defense = self.defense.clone();
             child.compaction = self.compaction;
             labels.insert(call_id.to_owned(), description.clone());
             let h = ChildHost { call_id: call_id.to_owned(), tx: tx.clone() };

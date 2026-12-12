@@ -1,0 +1,5 @@
+thor 0.0.2 · endpoint mock · http://mock-model:8000/v1 · ~/app · session f62358b3
+  edit  .env
+        defense ● SAFE  · typesafe (jev-latest) · 954 tok · 203 ms
+        1 replacement
+100 in · 20 out · 00:00:00 · resume with thor --resume f62358b3

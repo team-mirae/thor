@@ -1,0 +1,61 @@
+{
+  "session": {
+    "id": "f7c75bf9",
+    "title": "find the TODOs in this repo",
+    "endpoint": "mock",
+    "model": "safe-grep",
+    "cwd": "/home/dev/app",
+    "state": "idle",
+    "created_at": "2026-12-12T08:13:36Z",
+    "updated_at": "2026-12-12T08:13:36Z",
+    "usage": {
+      "input_tokens": 100,
+      "output_tokens": 20
+    },
+    "interface": "cli"
+  },
+  "history": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "find the TODOs in this repo"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "call_0",
+          "name": "grep",
+          "input": {
+            "pattern": "TODO"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "call_0",
+          "content": "src/main.rs:2: fn main() { parse_cfg(); } // TODO: args",
+          "is_error": false
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "Done."
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{"seq":1,"at":"2026-12-12T08:13:36Z","type":"user_message","text":"find the TODOs in this repo"}
+{"seq":2,"at":"2026-12-12T08:13:36Z","type":"usage","input_tokens":100,"output_tokens":10}
+{"seq":3,"at":"2026-12-12T08:13:36Z","type":"tool_call","call_id":"call_0","tool":"grep","summary":"TODO","input":{"pattern":"TODO"}}
+{"seq":4,"at":"2026-12-12T08:13:36Z","type":"defense","call_id":"call_0","check":"tool_call","level":"SAFE","reasons":["known harmless; the typed model was not asked"],"answers":{},"provider":"code","millis":0,"input_tokens":0}
+{"seq":5,"at":"2026-12-12T08:13:36Z","type":"tool_result","call_id":"call_0","ok":true,"summary":"1 matches in 1 files","output":"src/main.rs:2: fn main() { parse_cfg(); } // TODO: args"}
+{"seq":6,"at":"2026-12-12T08:13:36Z","type":"text_delta","text":"Done."}
+{"seq":7,"at":"2026-12-12T08:13:36Z","type":"usage","input_tokens":100,"output_tokens":20}
+{"seq":8,"at":"2026-12-12T08:13:36Z","type":"turn_done","stop_reason":"end_turn"}

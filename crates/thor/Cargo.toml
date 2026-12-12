@@ -1,0 +1,12 @@
+[package]
+name = "thor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+futures = "0.3.34"
+thor-core = { path = "../thor-core" }
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "io-std", "io-util"] }

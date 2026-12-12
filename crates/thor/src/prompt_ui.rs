@@ -1,12 +1,10 @@
-//! The interactive screen: the mascot at the top, the transcript scrolling
-//! above a prompt pinned to the bottom row, and a `/` menu that opens above the
-//! prompt with every matching command while one is being typed.
+//! The prompt of the full-screen UI: the message box editor, the `/` menu
+//! that opens above it with every matching command while one is being typed,
+//! the splash, and the always-visible status panel ("cockpit") below the box.
+//! The screen itself (transcript, layout, rendering) lives in `tui`.
 
-use crate::auth_ui::Raw;
-use crossterm::cursor::{self, MoveTo, RestorePosition, SavePosition};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crossterm::queue;
-use crossterm::terminal::{self, Clear, ClearType};
+use crate::tui;
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use std::io::Write;
 use thor_core::term::Painter;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -109,10 +107,25 @@ pub const KEYS: &[(&str, &str)] = &[
         "ctrl-c",
         "While the agent is working: stop the turn (the model is aborted, the session stays). At the prompt: clear the line. It never quits thor.",
     ),
-    ("ctrl-d", "Quit when the line is empty."),
+    (
+        "ctrl-d",
+        "Quit when the line is empty. The session is saved; thor prints how to resume it.",
+    ),
+    (
+        "PgUp, PgDn",
+        "Scroll the conversation a page up or down, also while the agent works. The panel shows VIEW SCROLLED UP while you are not at the end.",
+    ),
+    (
+        "shift-↑ ↓",
+        "Scroll the conversation a few lines. The mouse wheel does not scroll it: thor leaves the mouse to your terminal so selecting text keeps working.",
+    ),
+    (
+        "End",
+        "Back to the end of the conversation, following new output. Typing at the prompt does the same.",
+    ),
     (
         "permission prompts",
-        "When the agent wants to run a command or edit a file that no rule allows: a = allow once, A = always allow (adds a rule), d = deny.",
+        "When the agent wants to run a command or edit a file that no rule allows, type in the box and press enter: a = allow once, A = always allow (adds a rule), d = deny.",
     ),
 ];
 
@@ -278,61 +291,74 @@ impl<'h> Prompt<'h> {
 
     /// The input line (without the `› ` marker), cut from the left to fit
     /// `room` columns.
+    #[cfg(test)]
     pub fn visible(&self, room: usize) -> String {
-        let shown: String = self
-            .buf
-            .chars()
-            .map(|c| if c == '\n' { '↵' } else { c })
-            .collect();
-        if shown.width() <= room {
-            return shown;
-        }
-        let mut out: Vec<char> = Vec::new();
-        let mut w = 1; // the leading ellipsis
-        for c in shown.chars().rev() {
-            let cw = c.width().unwrap_or(0);
-            if w + cw > room {
-                break;
-            }
-            w += cw;
-            out.push(c);
-        }
-        std::iter::once('…').chain(out.into_iter().rev()).collect()
+        visible(&self.buf, room)
     }
 
-    /// The `/` menu: one row per matching command, the one Enter would run
-    /// marked. Empty when no command is being typed. Rows fit in `cols`.
+    /// The `/` menu for this line; see [`menu_rows`].
+    #[cfg(test)]
     pub fn menu_rows(&self, p: Painter, cols: usize) -> Vec<String> {
-        let Some(shown) = self.matches() else {
-            return Vec::new();
-        };
-        if shown.is_empty() {
-            return vec![p.dim(&cut(
-                "  no command starts with that · enter sends it as a message",
-                cols,
-            ))];
-        }
-        let sel = self.sel.min(shown.len() - 1);
-        shown
-            .iter()
-            .enumerate()
-            .map(|(i, &c)| {
-                let (name, args, desc) = COMMANDS[c];
-                let label = if args.is_empty() {
-                    format!("/{name}")
-                } else {
-                    format!("/{name} {args}")
-                };
-                let label = format!("{label:<LABEL_W$}");
-                let desc = cut(first_sentence(desc), cols.saturating_sub(LABEL_W + 4));
-                if i == sel {
-                    format!("{} {}  {}", p.red("›"), p.bold(&label), desc)
-                } else {
-                    format!("  {}  {}", label, p.dim(&desc))
-                }
-            })
-            .collect()
+        menu_rows(p, &self.buf, self.sel, cols)
     }
+}
+
+/// `buf` as shown in the box (line breaks as `↵`), cut from the left to fit
+/// `room` columns.
+pub fn visible(buf: &str, room: usize) -> String {
+    let shown: String = buf
+        .chars()
+        .map(|c| if c == '\n' { '↵' } else { c })
+        .collect();
+    if shown.width() <= room {
+        return shown;
+    }
+    let mut out: Vec<char> = Vec::new();
+    let mut w = 1; // the leading ellipsis
+    for c in shown.chars().rev() {
+        let cw = c.width().unwrap_or(0);
+        if w + cw > room {
+            break;
+        }
+        w += cw;
+        out.push(c);
+    }
+    std::iter::once('…').chain(out.into_iter().rev()).collect()
+}
+
+/// The `/` menu for the line `buf` with `sel` highlighted: one row per
+/// matching command, the one Enter would run marked. Empty when no command is
+/// being typed. Rows fit in `cols`.
+pub fn menu_rows(p: Painter, buf: &str, sel: usize, cols: usize) -> Vec<String> {
+    let Some(shown) = matches(buf) else {
+        return Vec::new();
+    };
+    if shown.is_empty() {
+        return vec![p.dim(&cut(
+            "  no command starts with that · enter sends it as a message",
+            cols,
+        ))];
+    }
+    let sel = sel.min(shown.len() - 1);
+    shown
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            let (name, args, desc) = COMMANDS[c];
+            let label = if args.is_empty() {
+                format!("/{name}")
+            } else {
+                format!("/{name} {args}")
+            };
+            let label = format!("{label:<LABEL_W$}");
+            let desc = cut(first_sentence(desc), cols.saturating_sub(LABEL_W + 4));
+            if i == sel {
+                format!("{} {}  {}", p.red("›"), p.bold(&label), desc)
+            } else {
+                format!("  {}  {}", label, p.dim(&desc))
+            }
+        })
+        .collect()
 }
 
 /// Width of the command column in the menu.
@@ -345,7 +371,7 @@ fn first_sentence(s: &str) -> &str {
 }
 
 /// Cut `s` to `cols` columns, ending in `…` if anything was dropped.
-fn cut(s: &str, cols: usize) -> String {
+pub fn cut(s: &str, cols: usize) -> String {
     if s.width() <= cols {
         return s.to_owned();
     }
@@ -397,16 +423,6 @@ pub fn splash(p: Painter, info: &[String]) -> Vec<String> {
             format!("  {a}{}{text}", " ".repeat(16 - w))
         })
         .collect()
-}
-
-/// Rows to scroll the transcript up so `grow` more rows can be taken from the
-/// bottom of the scroll region, given the last row of the region and the row
-/// the transcript cursor is on (rows below it are empty). Returns the scroll
-/// and the cursor row afterwards.
-fn plan_grow(region_bottom: u16, cursor_row: u16, grow: u16) -> (u16, u16) {
-    let free = region_bottom.saturating_sub(cursor_row);
-    let scroll = grow.saturating_sub(free);
-    (scroll, cursor_row.saturating_sub(scroll))
 }
 
 /// How a reading should be read at a glance. Every tone also has words; the
@@ -504,12 +520,20 @@ impl State {
     }
 
     /// The label on the message box.
-    fn box_title(&self) -> String {
+    pub fn box_title(&self) -> String {
         match self {
             State::Ready => "MESSAGE".into(),
-            State::Asking(_) => "ANSWER IN THE CONVERSATION ABOVE".into(),
+            State::Asking(_) => "ANSWER HERE - a ALLOW ONCE · A ALWAYS ALLOW · d DENY".into(),
             State::CutOff(by) => format!("CUT OFF - {by} · {}", crate::holding::WAY_BACK),
             _ => "MESSAGE - LOCKED WHILE THE AGENT WORKS".into(),
+        }
+    }
+
+    /// The hint in an empty box at the prompt, if this state has its own.
+    pub fn prompt_hint(&self) -> Option<String> {
+        match self {
+            State::CutOff(by) => Some(format!("cut off - {by} · {}", crate::holding::WAY_BACK)),
+            _ => None,
         }
     }
 }
@@ -538,7 +562,7 @@ pub fn pack(fields: &[Field], cols: usize) -> Vec<Vec<usize>> {
 
 /// The panel: STATE alone on the first row (its text changes length, so it
 /// must never push other readings around), then the other readings packed.
-fn panel_rows(p: Painter, state: &State, fields: &[Field], cols: usize) -> Vec<String> {
+pub fn panel_rows(p: Painter, state: &State, fields: &[Field], cols: usize) -> Vec<String> {
     let room = cols.saturating_sub(2);
     let mut rows = vec![format!(" {}", state.field().paint(p, room))];
     rows.extend(pack(fields, room).into_iter().map(|line| {
@@ -548,13 +572,8 @@ fn panel_rows(p: Painter, state: &State, fields: &[Field], cols: usize) -> Vec<S
     rows
 }
 
-/// Rows the panel needs at this width.
-fn panel_height(fields: &[Field], cols: usize) -> u16 {
-    1 + pack(fields, cols.saturating_sub(2)).len() as u16
-}
-
 /// The box borders: top with a title, bottom plain. Square corners in Mirae red.
-fn box_top(p: Painter, title: &str, cols: usize) -> String {
+pub fn box_top(p: Painter, title: &str, cols: usize) -> String {
     let title = cut(title, cols.saturating_sub(6));
     let fill = cols.saturating_sub(title.width() + 5);
     format!(
@@ -565,31 +584,14 @@ fn box_top(p: Painter, title: &str, cols: usize) -> String {
     )
 }
 
-fn box_bottom(p: Painter, cols: usize) -> String {
+pub fn box_bottom(p: Painter, cols: usize) -> String {
     p.red(&format!("└{}┘", "─".repeat(cols.saturating_sub(2))))
-}
-
-/// The full-screen layout, from the top: the transcript scrolling in a
-/// terminal scroll region, the `/` menu while a command is being typed, the
-/// message box (three rows) and the status panel. The box and panel are drawn
-/// on every frame, including while the agent works, so nothing about the
-/// session is ever hidden. Dropping it gives the screen back.
-pub struct Screen {
-    rows: u16,
-    /// Status panel rows below the box.
-    status: u16,
-    /// Menu rows above the box.
-    menu: u16,
-    /// Where the transcript continues (column, row).
-    cur: (u16, u16),
-    /// The terminal's colours were replaced and must be given back.
-    dark: bool,
 }
 
 /// Ink #15171A background, paper #F6F5F2 text, Mirae red cursor: set the
 /// terminal's default colours (OSC 11/10/12), so every cell, including ones
 /// written by the model or a tool, sits on the thor background.
-fn paint_terminal(w: &mut impl Write) -> std::io::Result<()> {
+pub fn paint_terminal(w: &mut impl Write) -> std::io::Result<()> {
     write!(
         w,
         "\x1b]11;#15171A\x07\x1b]10;#F6F5F2\x07\x1b]12;#9F0000\x07"
@@ -604,307 +606,56 @@ pub fn restore_terminal() {
 }
 
 /// Rows the message box takes.
-const BOX: u16 = 3;
+pub const BOX: u16 = 3;
 
 /// How often the prompt asks whether the readings changed while it waits for keys.
 pub const RECHECK: std::time::Duration = std::time::Duration::from_millis(150);
 
-impl Screen {
-    /// Clear the screen (old contents scroll into the scrollback) and draw
-    /// `top` at the top. Fails on a terminal too small to be useful.
-    pub fn enter(top: &[String], dark: bool) -> std::io::Result<Screen> {
-        let (_, rows) = terminal::size()?;
-        if rows < 16 {
-            return Err(std::io::Error::other("terminal too small"));
-        }
-        let mut err = std::io::stderr();
-        if dark {
-            paint_terminal(&mut err)?;
-        }
-        queue!(err, MoveTo(0, rows - 1))?;
-        write!(err, "{}", "\n".repeat(rows as usize))?;
-        let sc = Screen {
-            rows,
-            status: 0,
-            menu: 0,
-            cur: (0, 0),
-            dark,
-        };
-        sc.set_region(&mut err)?;
-        queue!(err, MoveTo(0, 0))?;
-        for l in top {
-            write!(err, "{l}\r\n")?;
-        }
-        write!(err, "\r\n")?;
-        err.flush()?;
-        Ok(sc)
-    }
-
-    /// Rows below the scroll region.
-    fn bottom(&self) -> u16 {
-        BOX + self.status + self.menu
-    }
-
-    /// Last row of the scroll region (0-based).
-    fn region_bottom(&self) -> u16 {
-        self.rows - 1 - self.bottom()
-    }
-
-    /// Set the region; this moves the cursor home, so callers move it after.
-    fn set_region(&self, w: &mut impl Write) -> std::io::Result<()> {
-        write!(w, "\x1b[1;{}r", self.region_bottom() + 1)
-    }
-
-    /// Resize the bottom area to `status` panel rows and `menu` menu rows,
-    /// scrolling the transcript up if it needs the room. Needs `cur` to be the
-    /// real cursor, so it only runs at the prompt.
-    fn layout(&mut self, w: &mut impl Write, status: u16, menu: u16) -> std::io::Result<()> {
-        let cap = self.rows.saturating_sub(4 + BOX);
-        let status = status.min(cap);
-        let menu = menu.min(cap - status);
-        let (old, new) = (self.status + self.menu, status + menu);
-        if new > old {
-            let (scroll, row) = plan_grow(self.region_bottom(), self.cur.1, new - old);
-            if scroll > 0 {
-                queue!(w, MoveTo(0, self.region_bottom()))?;
-                write!(w, "{}", "\n".repeat(scroll as usize))?;
-                self.cur.1 = row;
-            }
-        }
-        let old_top = self.region_bottom() + 1;
-        (self.status, self.menu) = (status, menu);
-        if new != old {
-            self.set_region(w)?;
-        }
-        for r in old_top..self.region_bottom() + 1 {
-            // Rows given back to the transcript start empty.
-            queue!(w, MoveTo(0, r), Clear(ClearType::CurrentLine))?;
-        }
-        Ok(())
-    }
-
-    fn resize(&mut self, w: &mut impl Write, rows: u16) -> std::io::Result<()> {
-        self.rows = rows.max(BOX + 5);
-        let cap = self.rows.saturating_sub(4 + BOX);
-        self.status = self.status.min(cap);
-        self.menu = self.menu.min(cap - self.status);
-        self.cur.1 = self.cur.1.min(self.region_bottom());
-        self.set_region(w)
-    }
-
-    /// Draw the box frame and the status panel (not the line inside the box).
-    fn draw_frame(
-        &self,
-        w: &mut impl Write,
-        p: Painter,
-        state: &State,
-        fields: &[Field],
-        cols: usize,
-    ) -> std::io::Result<()> {
-        let top = self.rows - BOX - self.status;
-        queue!(w, MoveTo(0, top), Clear(ClearType::CurrentLine))?;
-        write!(w, "{}", box_top(p, &state.box_title(), cols))?;
-        queue!(w, MoveTo(0, top + 2), Clear(ClearType::CurrentLine))?;
-        write!(w, "{}", box_bottom(p, cols))?;
-        let rows = panel_rows(p, state, fields, cols);
-        for i in 0..self.status {
-            queue!(w, MoveTo(0, top + BOX + i), Clear(ClearType::CurrentLine))?;
-            match rows.get(i as usize) {
-                // Rows that no longer fit (the window got narrower mid-turn)
-                // say so instead of vanishing.
-                Some(r) if i + 1 < self.status || rows.len() <= self.status as usize => {
-                    write!(w, "{r}")?
-                }
-                Some(_) => write!(
-                    w,
-                    " {}",
-                    p.amber("● MORE READINGS THAN ROOM - /status lists them all")
-                )?,
-                None => {}
-            }
-        }
-        Ok(())
-    }
-
-    /// Write the line inside the box, leaving the cursor after the text.
-    fn draw_line(
-        &self,
-        w: &mut impl Write,
-        p: Painter,
-        text: &str,
-        hint: Option<&str>,
-        cols: usize,
-    ) -> std::io::Result<()> {
-        let row = self.rows - BOX - self.status + 1;
-        queue!(w, MoveTo(0, row), Clear(ClearType::CurrentLine))?;
-        let room = cols.saturating_sub(5);
-        let shown = match hint {
-            Some(h) => p.dim(&cut(h, room)),
-            None => text.to_owned(),
-        };
-        write!(w, "{} {} {}", p.red("│"), p.red("›"), shown)?;
-        queue!(w, MoveTo(cols.saturating_sub(1) as u16, row))?;
-        write!(w, "{}", p.red("│"))?;
-        let at = if hint.is_some() { 0 } else { text.width() };
-        queue!(w, MoveTo((4 + at).min(cols.saturating_sub(2)) as u16, row))
-    }
-
-    /// Draw everything at the prompt: menu, box with the input, panel.
-    fn draw(
-        &mut self,
-        p: Painter,
-        st: &Prompt,
-        state: &State,
-        fields: &[Field],
-    ) -> std::io::Result<()> {
-        // Build the whole frame, then write it at once: never half a panel.
-        let mut err: Vec<u8> = Vec::new();
-        let cols = terminal::size()
-            .map(|(c, _)| c as usize)
-            .unwrap_or(80)
-            .max(30);
-        let status = panel_height(fields, cols);
-        let mut rows = st.menu_rows(p, cols - 1);
-        let cap = (self.rows / 3).max(1) as usize;
-        if rows.len() > cap {
-            // Keep the highlighted row in view.
-            let sel = rows.iter().position(|r| r.contains('›')).unwrap_or(0);
-            let start = sel.saturating_sub(cap - 1);
-            rows = rows[start..start + cap].to_vec();
-        }
-        self.layout(&mut err, status, rows.len() as u16)?;
-        let top = self.region_bottom() + 1;
-        for (i, r) in rows.iter().take(self.menu as usize).enumerate() {
-            queue!(
-                err,
-                MoveTo(0, top + i as u16),
-                Clear(ClearType::CurrentLine)
-            )?;
-            write!(err, "{r}")?;
-        }
-        self.draw_frame(&mut err, p, state, fields, cols)?;
-        let shown = st.visible(cols.saturating_sub(6).max(8));
-        let cut_off = match state {
-            State::CutOff(by) => Some(format!("cut off - {by} · {}", crate::holding::WAY_BACK)),
-            _ => None,
-        };
-        let hint = if !shown.is_empty() {
-            None
-        } else if let Some(c) = cut_off.as_deref() {
-            Some(c)
-        } else if st.notice {
-            Some("ctrl-c aborts the model but never quits · /quit or ctrl-d to leave")
-        } else {
-            Some("message thor · / for commands · /help explains everything")
-        };
-        self.draw_line(&mut err, p, &shown, hint, cols)?;
-        let mut out = std::io::stderr();
-        out.write_all(&err)?;
-        out.flush()
-    }
-
-    /// Redraw the box and panel while the agent works, without moving the
-    /// transcript cursor. The panel keeps its height until the next prompt.
-    pub fn show(&self, p: Painter, state: &State, fields: &[Field]) -> std::io::Result<()> {
-        let mut err: Vec<u8> = Vec::new();
-        let _ = std::io::stdout().flush();
-        let cols = terminal::size()
-            .map(|(c, _)| c as usize)
-            .unwrap_or(80)
-            .max(30);
-        queue!(err, SavePosition)?;
-        self.draw_frame(&mut err, p, state, fields, cols)?;
-        let hint = match state {
-            State::Asking(_) => "type a, A or d in the conversation above and press enter",
-            _ => "the agent is working · ctrl-c aborts the model · thor keeps running",
-        };
-        self.draw_line(&mut err, p, "", Some(hint), cols)?;
-        queue!(err, RestorePosition)?;
-        let mut out = std::io::stderr();
-        out.write_all(&err)?;
-        out.flush()
-    }
-
-    /// Close the menu and put the cursor back where the transcript continues.
-    fn release(&mut self) -> std::io::Result<()> {
-        let mut err = std::io::stderr();
-        let status = self.status;
-        self.layout(&mut err, status, 0)?;
-        queue!(err, MoveTo(self.cur.0, self.cur.1))?;
-        if self.cur.0 > 0 {
-            write!(err, "\r\n")?;
-        }
-        err.flush()
-    }
-}
-
-impl Drop for Screen {
-    fn drop(&mut self) {
-        let mut err = std::io::stderr();
-        let _ = queue!(err, SavePosition);
-        let _ = write!(err, "\x1b[r");
-        let _ = queue!(err, RestorePosition, Clear(ClearType::FromCursorDown));
-        let _ = err.flush();
-        if self.dark {
-            restore_terminal();
-        }
-    }
-}
-
-/// Read one message in the box. Returns None to quit (ctrl-d on an empty
-/// line; ctrl-c never quits). A sent message is echoed into the transcript.
-/// While waiting for keys, `recheck` is asked every [`RECHECK`] for new
-/// readings (e.g. the session was claimed by another device); when it has
-/// some, the panel is redrawn and the line being typed is kept.
+/// Read one message in the box of the full-screen UI. Returns None to quit
+/// (ctrl-d on an empty line; ctrl-c never quits). A sent message is echoed
+/// into the transcript. PgUp/PgDn and shift+↑/↓ scroll the transcript; End
+/// or typing returns to the live end.
+///
+/// The prompt opens in `state` (READY, or CUT OFF). While waiting for keys,
+/// `recheck` is asked every [`RECHECK`] for new readings (e.g. the session
+/// was claimed by another device); when it has some, the panel is redrawn
+/// and the line being typed is kept.
 pub fn read(
     p: Painter,
     history: &[String],
     state: &State,
     fields: &[Field],
-    sc: &mut Screen,
     recheck: &mut dyn FnMut() -> Option<(State, Vec<Field>)>,
 ) -> std::io::Result<Option<String>> {
-    let (mut state, mut fields) = (state.clone(), fields.to_vec());
-    let _raw = Raw::on()?;
-    sc.cur = cursor::position()?;
-    if let Ok((_, rows)) = terminal::size()
-        && rows != sc.rows
-    {
-        sc.resize(&mut std::io::stderr(), rows)?;
-    }
     let mut st = Prompt::new(history);
-    sc.draw(p, &st, &state, &fields)?;
+    tui::prompt_begin(state, fields);
     loop {
-        if !event::poll(RECHECK)? {
+        let Some(ev) = tui::poll_event(RECHECK)? else {
             if let Some((s, f)) = recheck() {
-                (state, fields) = (s, f);
-                sc.draw(p, &st, &state, &fields)?;
+                tui::set_panel(s, f);
             }
             continue;
-        }
-        let step = match event::read()? {
-            Event::Key(k) if k.kind == KeyEventKind::Release => continue,
+        };
+        let step = match ev {
+            Event::Key(k) if k.code == KeyCode::End => {
+                tui::to_bottom();
+                continue;
+            }
             Event::Key(k) => st.key(k),
             Event::Paste(s) => st.paste(&s),
-            Event::Resize(_, rows) => {
-                sc.resize(&mut std::io::stderr(), rows)?;
-                Step::Edited
-            }
             _ => continue,
         };
         match step {
-            Step::Edited => sc.draw(p, &st, &state, &fields)?,
+            Step::Edited => tui::prompt_update(&st.buf, st.sel, st.notice),
             Step::Ignored => {}
             Step::Submit(text) => {
-                sc.release()?;
-                let mut err = std::io::stderr();
-                let body = text.replace('\n', "\r\n  ");
-                write!(err, "{} {}\r\n", p.red("›"), p.bold(&body))?;
-                err.flush()?;
+                tui::prompt_end();
+                let body = text.replace('\n', "\n  ");
+                tui::line(&format!("{} {}", p.red("›"), p.bold(&body)));
                 return Ok(Some(text));
             }
             Step::Quit => {
-                sc.release()?;
+                tui::prompt_end();
                 return Ok(None);
             }
         }
@@ -1033,16 +784,6 @@ mod tests {
         assert_eq!(s.len(), mascot(p).len());
         assert!(s[0].ends_with("thor 0.0.1"));
         assert_eq!(s[0].find("thor"), Some(2 + 16 + "▗▄▄▄▄▄▄▄▄▄▄▄▖".len() - 13));
-    }
-
-    #[test]
-    fn growing_the_menu_uses_empty_rows_before_scrolling() {
-        // Region ends on row 20; cursor on row 5: plenty of room, no scroll.
-        assert_eq!(plan_grow(20, 5, 6), (0, 5));
-        // Cursor on the last row: scroll by the whole amount.
-        assert_eq!(plan_grow(20, 20, 6), (6, 14));
-        // Two free rows: scroll the rest.
-        assert_eq!(plan_grow(20, 18, 6), (4, 14));
     }
 
     #[test]

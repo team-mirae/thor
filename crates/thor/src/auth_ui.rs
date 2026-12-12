@@ -1,11 +1,13 @@
 //! `thor auth` and `/auth`: pick an endpoint with the arrow keys and paste its
-//! API key, OpenCode-style. Drawn inline on stderr (no full-screen takeover);
-//! keys are masked while typed and saved through `thor_core::auth`.
+//! API key, OpenCode-style. Inside the full-screen UI the pickers draw above
+//! the message box; elsewhere (`thor auth`, `thor setup`) inline on stderr.
+//! Keys are masked while typed and saved through `thor_core::auth`.
 
 use crossterm::cursor::{MoveToColumn, MoveUp};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{self, Clear, ClearType};
 use crossterm::{execute, queue};
+use crate::tui::{self, say, say_out};
 use std::io::Write;
 use thor_core::auth::KeySource;
 use thor_core::config::{Config, Endpoint};
@@ -120,31 +122,42 @@ impl SecretInput {
     }
 }
 
-/// Puts the terminal in raw mode and restores it on drop, including on panic unwinds.
-pub(crate) struct Raw;
+/// Puts the terminal in raw mode and restores it on drop, including on panic
+/// unwinds. Does nothing inside the full-screen UI, which is raw throughout.
+pub(crate) struct Raw(bool);
 
 impl Raw {
     pub(crate) fn on() -> std::io::Result<Self> {
+        if tui::active() {
+            return Ok(Raw(false));
+        }
         terminal::enable_raw_mode()?;
         let _ = execute!(std::io::stderr(), event::EnableBracketedPaste);
-        Ok(Raw)
+        Ok(Raw(true))
     }
 }
 
 impl Drop for Raw {
     fn drop(&mut self) {
-        let _ = execute!(std::io::stderr(), event::DisableBracketedPaste);
-        let _ = terminal::disable_raw_mode();
+        if self.0 {
+            let _ = execute!(std::io::stderr(), event::DisableBracketedPaste);
+            let _ = terminal::disable_raw_mode();
+        }
     }
 }
 
-/// Redraws a block of lines in place on stderr.
+/// Redraws a block of lines in place: above the message box in the
+/// full-screen UI, else on stderr at the cursor.
 struct Frame {
     drawn: u16,
 }
 
 impl Frame {
     fn draw(&mut self, lines: &[String]) {
+        if tui::active() {
+            tui::set_overlay(lines.to_vec());
+            return;
+        }
         let mut err = std::io::stderr();
         let _ = queue!(err, MoveToColumn(0));
         if self.drawn > 0 {
@@ -161,11 +174,21 @@ impl Frame {
 
     /// Replace the frame with a short summary line (or nothing).
     fn finish(mut self, summary: Option<String>) {
+        if tui::active() {
+            tui::clear_overlay();
+            if let Some(s) = summary {
+                tui::line(&s);
+            }
+            return;
+        }
         self.draw(&summary.into_iter().collect::<Vec<_>>());
     }
 }
 
 fn next_key() -> std::io::Result<Option<Event>> {
+    if tui::active() {
+        return tui::next_event().map(Some);
+    }
     match event::read()? {
         Event::Key(k) if k.kind == KeyEventKind::Release => Ok(None),
         e => Ok(Some(e)),
@@ -178,16 +201,27 @@ pub fn pick(p: Painter, title: &str, rows: &[String], start: usize) -> std::io::
     let mut st = ListState::new(rows.len(), start);
     let mut frame = Frame { drawn: 0 };
     let render = |st: &ListState| {
+        // In the full-screen UI a long list shows the part around the highlight.
+        let fit = tui::overlay_room().unwrap_or(usize::MAX).saturating_sub(2).max(1);
+        let (start, end) = window(rows.len(), st.at, fit);
         let mut out = vec![format!("  {}", p.bold(title))];
-        for (i, r) in rows.iter().enumerate() {
+        for (i, r) in rows.iter().enumerate().take(end).skip(start) {
             out.push(if i == st.at { format!("{} {}", p.red("›"), p.bold(r)) } else { format!("  {r}") });
         }
-        out.push(p.dim("  ↑/↓ move · enter select · esc cancel"));
+        let more = if end - start < rows.len() { format!(" · {} of {}", st.at + 1, rows.len()) } else { String::new() };
+        out.push(p.dim(&format!("  ↑/↓ move · enter select · esc cancel{more}")));
         out
     };
     frame.draw(&render(&st));
     loop {
-        let Some(Event::Key(k)) = next_key()? else { continue };
+        let k = match next_key()? {
+            Some(Event::Key(k)) => k,
+            Some(Event::Resize(..)) => {
+                frame.draw(&render(&st));
+                continue;
+            }
+            _ => continue,
+        };
         match st.key(k) {
             ListStep::Moved => frame.draw(&render(&st)),
             ListStep::Chosen(i) => {
@@ -201,6 +235,16 @@ pub fn pick(p: Painter, title: &str, rows: &[String], start: usize) -> std::io::
             ListStep::Ignored => {}
         }
     }
+}
+
+/// The rows `[start, end)` of a list of `len` to show in `fit` rows, keeping
+/// `at` in view (near the middle once the list is long).
+fn window(len: usize, at: usize, fit: usize) -> (usize, usize) {
+    if len <= fit {
+        return (0, len);
+    }
+    let start = at.saturating_sub(fit / 2).min(len - fit);
+    (start, start + fit)
 }
 
 /// Masked key entry. Returns the key, or None if cancelled.
@@ -230,6 +274,10 @@ fn read_field(p: Painter, title: &str, hint: &str, initial: &str, masked: bool) 
         let step = match next_key()? {
             Some(Event::Key(k)) => input.key(k),
             Some(Event::Paste(s)) => input.paste(&s),
+            Some(Event::Resize(..)) => {
+                frame.draw(&render(&input));
+                continue;
+            }
             _ => continue,
         };
         match step {
@@ -273,7 +321,7 @@ pub fn set_key(p: Painter, ep: &Endpoint) -> anyhow::Result<bool> {
             Some(0) => {}
             Some(1) => {
                 thor_core::auth::remove(&ep.name)?;
-                eprintln!("{}", p.dim(&format!("  removed the saved key for {}", ep.name)));
+                say!("{}", p.dim(&format!("  removed the saved key for {}", ep.name)));
                 return Ok(true);
             }
             _ => return Ok(false),
@@ -284,11 +332,11 @@ pub fn set_key(p: Painter, ep: &Endpoint) -> anyhow::Result<bool> {
         _ => format!("or set {}", ep.key_env()),
     };
     let Some(key) = read_secret(p, &format!("API key for {} ({})", ep.name, ep.base_url), &hint)? else {
-        eprintln!("{}", p.dim("  cancelled"));
+        say!("{}", p.dim("  cancelled"));
         return Ok(false);
     };
     let path = thor_core::auth::set(&ep.name, &key)?;
-    eprintln!("{}", p.dim(&format!("  saved the key for {} in {}", ep.name, path.display())));
+    say!("{}", p.dim(&format!("  saved the key for {} in {}", ep.name, path.display())));
     Ok(true)
 }
 
@@ -296,7 +344,7 @@ pub fn set_key(p: Painter, ep: &Endpoint) -> anyhow::Result<bool> {
 pub fn menu(p: Painter, cfg: &Config, current: Option<&str>) -> anyhow::Result<bool> {
     let start = current.and_then(|c| cfg.endpoints.iter().position(|e| e.name == c)).unwrap_or(0);
     let Some(i) = pick(p, "Set an API key", &endpoint_rows(p, cfg), start)? else {
-        eprintln!("{}", p.dim("  cancelled"));
+        say!("{}", p.dim("  cancelled"));
         return Ok(false);
     };
     set_key(p, &cfg.endpoints[i])
@@ -310,7 +358,7 @@ pub fn pick_endpoint(p: Painter, rows: &[String], start: usize) -> std::io::Resu
 /// `thor auth list`: where each endpoint gets its key.
 pub fn list(p: Painter, cfg: &Config) {
     for row in endpoint_rows(p, cfg) {
-        println!("{row}");
+        say_out!("{row}");
     }
 }
 
@@ -323,6 +371,14 @@ mod tests {
     }
     fn ctrl(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn long_lists_show_the_part_around_the_highlight() {
+        assert_eq!(window(5, 3, 10), (0, 5));
+        assert_eq!(window(100, 0, 10), (0, 10));
+        assert_eq!(window(100, 50, 10), (45, 55));
+        assert_eq!(window(100, 99, 10), (90, 100));
     }
 
     #[test]

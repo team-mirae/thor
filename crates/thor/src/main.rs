@@ -9,6 +9,7 @@ mod auth_ui;
 mod holding;
 mod prompt_ui;
 mod setup_ui;
+mod tui;
 
 use clap::{Parser, Subcommand};
 use futures::future::BoxFuture;
@@ -25,6 +26,7 @@ use thor_core::permissions::Rules;
 use thor_core::store::{Interface, Meta, Recorder, Saved, State, Store, StoreError};
 use thor_core::term::Painter;
 use tokio::sync::mpsc;
+use tui::{say, say_out};
 
 #[derive(Parser)]
 #[command(
@@ -166,7 +168,7 @@ async fn main() {
     let args = Args::parse();
     let p = Painter::detect(true);
     if let Err(e) = run(args, p).await {
-        eprintln!("{} {e:#}", p.red("error:"));
+        say!("{} {e:#}", p.red("error:"));
         std::process::exit(1);
     }
 }
@@ -185,7 +187,7 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
                 && std::io::stdin().is_terminal()
                 && std::io::stderr().is_terminal() =>
         {
-            eprintln!(
+            say!(
                 "{}",
                 p.dim(&format!(
                     "  no config found (looked in {}) · let's add a provider",
@@ -291,18 +293,14 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
 
     let full = interactive && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     let screen = if full {
-        {
-            let dark = cfg.theme == thor_core::config::Theme::Dark;
-            if dark {
-                // A panic must not leave the terminal in thor's colours.
-                let prev = std::panic::take_hook();
-                std::panic::set_hook(Box::new(move |info| {
-                    prompt_ui::restore_terminal();
-                    prev(info);
-                }));
-            }
-            prompt_ui::Screen::enter(&prompt_ui::splash(p, &splash_info(p, &agent, &id)), dark).ok()
-        }
+        let dark = cfg.theme == thor_core::config::Theme::Dark;
+        // A panic must not leave the terminal in thor's screen, raw mode or colours.
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            tui::leave_on_panic();
+            prev(info);
+        }));
+        tui::enter(p, dark, &prompt_ui::splash(p, &splash_info(p, &agent, &id))).ok()
     } else {
         None
     };
@@ -314,7 +312,7 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
     host.hold(&store, lease, false);
     agent.mcp = start_mcp(&cfg, &agent.cwd, &mut host).await?;
     if interactive && agent.endpoint.key_required && agent.endpoint.api_key().is_none() {
-        eprintln!(
+        say!(
             "{}",
             p.dim(&format!(
                 "  no API key for {} · /auth to set one",
@@ -348,24 +346,25 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
             host.refresh(&agent);
             host.set_state(prompt_ui::State::Compacting);
             let lost = host.lost();
+            let stop = interrupted(host.answer_tx.clone());
             let outcome = tokio::select! {
                 r = agent.compact(&mut host) => Turn::Done(r),
-                _ = tokio::signal::ctrl_c() => Turn::Stopped,
+                _ = stop => Turn::Stopped,
                 by = lost => Turn::CutOff(by),
             };
             let state = match outcome {
                 Turn::Done(Ok(true)) => State::Idle,
                 Turn::Done(Ok(false)) => {
-                    eprintln!("{}", p.dim("  nothing to compact yet"));
+                    say!("{}", p.dim("  nothing to compact yet"));
                     State::Idle
                 }
                 Turn::Done(Err(e)) => {
                     host.record(EventKind::Error { message: e.clone() });
-                    eprintln!("{} {e}", p.red("error:"));
+                    say!("{} {e}", p.red("error:"));
                     State::Error
                 }
                 Turn::Stopped => {
-                    eprintln!("{}", p.dim("  stopped"));
+                    say!("{}", p.dim("  stopped"));
                     State::Idle
                 }
                 Turn::CutOff(by) => {
@@ -384,7 +383,7 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
             match (words.next().unwrap_or(""), words.next()) {
                 ("setup", None) => {
                     if !host.can_take_over() {
-                        eprintln!("{}", p.dim("  /setup needs a terminal; use `thor setup`"));
+                        say!("{}", p.dim("  /setup needs a terminal; use `thor setup`"));
                     } else {
                         run_setup(p, &mut cfg, &cfg_path, &mut agent).await;
                     }
@@ -423,7 +422,7 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
                 ("claim", None) => {
                     host.sync_holding();
                     if !host.holding.is_cut_off() {
-                        eprintln!(
+                        say!(
                             "{}",
                             p.dim(&format!(
                                 "  this terminal already holds session {}",
@@ -432,7 +431,7 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
                         );
                     } else if let Err(e) = take_back(&store, &mut agent, &mut host, &mut meta, me())
                     {
-                        eprintln!("{} {e}", p.red("error:"));
+                        say!("{} {e}", p.red("error:"));
                     }
                     host.refresh(&agent);
                     continue;
@@ -463,9 +462,9 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
                             } else {
                                 format!("{old} stays with its new holder")
                             };
-                            eprintln!("{}", p.dim(&format!("  new session {id} · {left}")));
+                            say!("{}", p.dim(&format!("  new session {id} · {left}")));
                         }
-                        Err(e) => eprintln!("{} {e}", p.red("error:")),
+                        Err(e) => say!("{} {e}", p.red("error:")),
                     }
                     host.refresh(&agent);
                     continue;
@@ -482,7 +481,7 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
             if !host.can_take_over()
                 || !tokio::task::block_in_place(|| auth_ui::set_key(p, &agent.endpoint))?
             {
-                eprintln!("{}", p.dim("  not sent: no API key · /auth to set one"));
+                say!("{}", p.dim("  not sent: no API key · /auth to set one"));
                 continue;
             }
         }
@@ -496,17 +495,19 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
         host.refresh(&agent);
         host.set_state(prompt_ui::State::Thinking);
         let lost = host.lost();
+        let stop = interrupted(host.answer_tx.clone());
         let outcome = tokio::select! {
             r = agent.run(&text, &mut host) => Turn::Done(r),
-            _ = tokio::signal::ctrl_c() => Turn::Stopped,
+            _ = stop => Turn::Stopped,
             by = lost => Turn::CutOff(by),
         };
         host.end_text();
+        tui::ask_end();
         let stop = match outcome {
             Turn::Stopped => {
                 agent.repair();
                 // Overwrite the `^C` the terminal echoed.
-                eprintln!(
+                say!(
                     "\r\x1b[2K{}",
                     p.dim("  stopped · the model was aborted; thor keeps running")
                 );
@@ -525,7 +526,7 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
             Turn::Done(Err(_)) => None, // already printed as an error event
         };
         if stop == Some(StopReason::MaxTurns) {
-            eprintln!(
+            say!(
                 "{}",
                 p.red(&format!(
                     "  stopped after {} model calls",
@@ -555,8 +556,35 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
             break;
         }
     }
+    if host.screen.take().is_some() {
+        // Back on the terminal's own screen: say how to come back.
+        eprintln!(
+            "{}",
+            p.dim(&format!(
+                "thor · session {} · {} in · {} out · resume with thor --resume {}",
+                meta.id,
+                group(agent.usage.input_tokens),
+                group(agent.usage.output_tokens),
+                meta.id
+            ))
+        );
+    }
     host.release();
     Ok(())
+}
+
+/// Resolves when the user asks to stop the running turn: ctrl-c, which in
+/// the full-screen UI arrives as a key (watched here, along with scrolling
+/// and permission answers for `answers`), else as SIGINT.
+async fn interrupted(answers: mpsc::UnboundedSender<String>) {
+    if tui::active() {
+        tokio::select! {
+            _ = tui::until_interrupt(&answers) => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    } else {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 /// How a turn (or compaction) ended.
@@ -597,7 +625,7 @@ fn take_session(
                 "session {id} is held by {who}; run again with --claim to take it (that cuts the other one off)"
             );
         }
-        eprintln!("  session {id} is held by {who}");
+        say!("  session {id} is held by {who}");
         eprint!(
             "  claim it? the other one is cut off and its running turn stops {} ",
             p.bold("[y/N]")
@@ -611,7 +639,7 @@ fn take_session(
     }
     let (lease, _) = store.claim(id, me)?;
     thor_core::lease::settle_after_claim(&lease)?;
-    eprintln!(
+    say!(
         "{}",
         p.dim(&format!(
             "  claimed session {id} from {}; it was cut off",
@@ -643,7 +671,7 @@ fn take_back(
     let from = before
         .map(|h| format!(" from {}; it was cut off", h.describe()))
         .unwrap_or_default();
-    eprintln!(
+    say!(
         "{}",
         host.p.dim(&format!(
             "  this terminal holds session {} again{from}",
@@ -667,7 +695,7 @@ fn begin_turn(
     let p = host.p;
     host.sync_holding();
     if host.holding.is_cut_off() {
-        eprintln!("{}", p.red(&format!("  {}", host.holding.refusal())));
+        say!("{}", p.red(&format!("  {}", host.holding.refusal())));
         host.refresh(agent);
         return false;
     }
@@ -677,7 +705,7 @@ fn begin_turn(
         if thor_core::store::sync_before_turn(store, agent, rec, meta) {
             // Keep the endpoint chosen here; the history is the shared one.
             agent.endpoint = before;
-            eprintln!(
+            say!(
                 "{}",
                 p.dim(
                     "  this session changed in another interface; continuing from its latest state"
@@ -694,7 +722,7 @@ fn begin_turn(
         meta.state = State::Running;
         meta.interface = Interface::Cli;
         if let Err(e) = save_session(meta, agent, host) {
-            eprintln!("{} {e}", p.red("error:"));
+            say!("{} {e}", p.red("error:"));
         }
     }
     true
@@ -743,14 +771,14 @@ async fn start_mcp(
     let mut trust = mcp::Trust::load_user();
     let mut loaded = mcp::load(&cfg.mcp_servers, Some(cwd), &trust);
     for problem in &loaded.problems {
-        eprintln!("  {} {problem}", p.red("mcp:"));
+        say!("  {} {problem}", p.red("mcp:"));
     }
     if let Some(u) = loaded.untrusted.clone() {
         if host.interactive && host.confirm_project_mcp(&u).await {
             trust.trust(&u.path, &u.content)?;
             loaded.accept_untrusted();
         } else {
-            eprintln!(
+            say!(
                 "{}",
                 p.dim(&format!(
                     "  mcp: {} is not trusted; its servers were not started (thor mcp trust)",
@@ -773,7 +801,7 @@ fn print_mcp_lines(clients: &McpClients, p: Painter) {
         match &s.error {
             None => {
                 let n = s.tools.len();
-                eprintln!(
+                say!(
                     "{}",
                     p.dim(&format!(
                         "  mcp {} · {n} tool{}",
@@ -782,7 +810,7 @@ fn print_mcp_lines(clients: &McpClients, p: Painter) {
                     ))
                 );
             }
-            Some(e) => eprintln!(
+            Some(e) => say!(
                 "{} {}",
                 p.dim(&format!("  mcp {} ·", s.name)),
                 p.red(&one_line(e))
@@ -790,7 +818,7 @@ fn print_mcp_lines(clients: &McpClients, p: Painter) {
         }
     }
     for w in &clients.warnings {
-        eprintln!("{}", p.dim(&format!("  mcp: {w}")));
+        say!("{}", p.dim(&format!("  mcp: {w}")));
     }
 }
 
@@ -799,32 +827,32 @@ async fn mcp_command(cmd: McpCmd, cfg: &Config, cwd: &Path, p: Painter) -> anyho
     let mut trust = mcp::Trust::load_user();
     let loaded = mcp::load(&cfg.mcp_servers, Some(cwd), &trust);
     for problem in &loaded.problems {
-        eprintln!("{} {problem}", p.red("error:"));
+        say!("{} {problem}", p.red("error:"));
     }
     match cmd {
         McpCmd::Trust => {
             let Some(u) = loaded.untrusted else {
                 let file = cwd.join(".mcp.json");
                 if file.exists() {
-                    eprintln!("{} is already trusted", tilde(&file));
+                    say!("{} is already trusted", tilde(&file));
                 } else {
-                    eprintln!("no {} here", tilde(&file));
+                    say!("no {} here", tilde(&file));
                 }
                 return Ok(());
             };
             trust.trust(&u.path, &u.content)?;
-            println!(
+            say_out!(
                 "trusted {}; these servers will start with thor sessions here:",
                 tilde(&u.path)
             );
             for (name, target) in &u.servers {
-                println!("  {name}  {target}");
+                say_out!("  {name}  {target}");
             }
         }
         McpCmd::List => {
             let untrusted = loaded.untrusted.clone();
             if loaded.entries.is_empty() && untrusted.is_none() {
-                println!(
+                say_out!(
                     "no MCP servers configured (see `.mcp.json`, ~/.config/thor/mcp.json, [mcp_servers])"
                 );
                 return Ok(());
@@ -840,7 +868,7 @@ async fn mcp_command(cmd: McpCmd, cfg: &Config, cwd: &Path, p: Painter) -> anyho
                     ),
                     Some(e) => p.red(&format!("error: {}", one_line(e))),
                 };
-                println!(
+                say_out!(
                     "{}  {}  {}",
                     p.bold(&s.name),
                     p.dim(&format!(
@@ -852,14 +880,14 @@ async fn mcp_command(cmd: McpCmd, cfg: &Config, cwd: &Path, p: Painter) -> anyho
                     state
                 );
                 for t in &s.tools {
-                    println!("    {}  {}", t.name, p.dim(&one_line(&t.description)));
+                    say_out!("    {}  {}", t.name, p.dim(&one_line(&t.description)));
                 }
             }
             for w in &clients.warnings {
-                println!("{}", p.dim(w));
+                say_out!("{}", p.dim(w));
             }
             if let Some(u) = untrusted {
-                println!(
+                say_out!(
                     "{}",
                     p.dim(&format!(
                         "{} is not trusted (thor mcp trust); not started:",
@@ -867,7 +895,7 @@ async fn mcp_command(cmd: McpCmd, cfg: &Config, cwd: &Path, p: Painter) -> anyho
                     ))
                 );
                 for (name, target) in &u.servers {
-                    println!("{}", p.dim(&format!("  {name}  {target}")));
+                    say_out!("{}", p.dim(&format!("  {name}  {target}")));
                 }
             }
         }
@@ -886,9 +914,9 @@ fn slash(cmd: &str, agent: &mut Agent, cfg: &Config, p: Painter, host: &Cli) -> 
         "quit" | "exit" | "q" => return true,
         "auth" | "login" | "key" => {
             if !host.can_take_over() {
-                eprintln!("{}", p.dim("  /auth needs a terminal; use `thor auth set NAME`"));
+                say!("{}", p.dim("  /auth needs a terminal; use `thor auth set NAME`"));
             } else if let Err(e) = tokio::task::block_in_place(|| auth_ui::menu(p, cfg, Some(&agent.endpoint.name))) {
-                eprintln!("{} {e:#}", p.red("error:"));
+                say!("{} {e:#}", p.red("error:"));
             }
         }
         "endpoint" | "providers" | "provider" => match parts.next() {
@@ -904,31 +932,31 @@ fn slash(cmd: &str, agent: &mut Agent, cfg: &Config, p: Painter, host: &Cli) -> 
                     Ok(Some(i)) => {
                         let ep = &cfg.endpoints[i];
                         agent.endpoint = ep.clone();
-                        eprintln!("{}", p.dim(&format!("  endpoint {} · {}", ep.name, ep.base_url)));
+                        say!("{}", p.dim(&format!("  endpoint {} · {}", ep.name, ep.base_url)));
                     }
                     Ok(None) => {}
-                    Err(e) => eprintln!("{} {e}", p.red("error:")),
+                    Err(e) => say!("{} {e}", p.red("error:")),
                 }
             }
             None => {
                 for name in cfg.names() {
                     let mark = if name == agent.endpoint.name { "*" } else { " " };
-                    eprintln!("  {mark} {name}");
+                    say!("  {mark} {name}");
                 }
             }
             Some(name) => match cfg.pick(Some(name)) {
                 Ok(ep) => {
                     agent.endpoint = ep.clone();
-                    eprintln!("{}", p.dim(&format!("  endpoint {} · {}", ep.name, ep.base_url)));
+                    say!("{}", p.dim(&format!("  endpoint {} · {}", ep.name, ep.base_url)));
                 }
-                Err(e) => eprintln!("{} {e}", p.red("error:")),
+                Err(e) => say!("{} {e}", p.red("error:")),
             },
         },
         "clear" => {
             agent.history.clear();
-            eprintln!("{}", p.dim("  history cleared"));
+            say!("{}", p.dim("  history cleared"));
         }
-        _ => eprintln!(
+        _ => say!(
             "{}",
             p.dim("  /providers [NAME] · /models [ID] · /auth · /setup · /compact · /clear · /claim · /new · /quit")
         ),
@@ -946,7 +974,7 @@ async fn run_setup(p: Painter, cfg: &mut Config, cfg_path: &std::path::Path, age
             *cfg = fresh;
             if let Ok(ep) = cfg.pick(Some(&name)) {
                 agent.endpoint = ep.clone();
-                eprintln!(
+                say!(
                     "{}",
                     p.dim(&format!(
                         "  endpoint {} · {} · {}",
@@ -958,7 +986,7 @@ async fn run_setup(p: Painter, cfg: &mut Config, cfg_path: &std::path::Path, age
             }
         }
         Ok((None, _)) => {}
-        Err(e) => eprintln!("{} {e:#}", p.red("error:")),
+        Err(e) => say!("{} {e:#}", p.red("error:")),
     }
 }
 
@@ -998,7 +1026,7 @@ async fn providers_menu(
         Ok(Some(i)) if i < cfg.endpoints.len() => {
             let ep = &cfg.endpoints[i];
             agent.endpoint = ep.clone();
-            eprintln!(
+            say!(
                 "{}",
                 p.dim(&format!(
                     "  endpoint {} · {} · {}",
@@ -1008,12 +1036,12 @@ async fn providers_menu(
                 ))
             );
             if ep.key_required && ep.api_key().is_none() {
-                eprintln!("{}", p.dim("  no API key yet · /auth to set one"));
+                say!("{}", p.dim("  no API key yet · /auth to set one"));
             }
         }
         Ok(Some(_)) => run_setup(p, cfg, cfg_path, agent).await,
         Ok(None) => {}
-        Err(e) => eprintln!("{} {e}", p.red("error:")),
+        Err(e) => say!("{} {e}", p.red("error:")),
     }
 }
 
@@ -1024,7 +1052,7 @@ async fn models_cmd(p: Painter, agent: &mut Agent, arg: Option<&str>, tty: bool)
         Some(id) => id.to_owned(),
         None if !tty => {
             if let Err(e) = setup_ui::print_models(p, &agent.endpoint).await {
-                eprintln!("{} {e}", p.red("error:"));
+                say!("{} {e}", p.red("error:"));
             }
             return;
         }
@@ -1032,13 +1060,13 @@ async fn models_cmd(p: Painter, agent: &mut Agent, arg: Option<&str>, tty: bool)
             Ok(Some(m)) if !m.is_empty() => m,
             Ok(_) => return,
             Err(e) => {
-                eprintln!("{} {e:#}", p.red("error:"));
+                say!("{} {e:#}", p.red("error:"));
                 return;
             }
         },
     };
     agent.endpoint.model = Some(chosen.clone());
-    eprintln!(
+    say!(
         "{}",
         p.dim(&format!(
             "  model {chosen} for this session only · the default for {} is set in settings (thor endpoints model {} ID)",
@@ -1064,7 +1092,7 @@ async fn setup_cmd(args: &Args, p: Painter) -> anyhow::Result<()> {
         .filter(|(_, at)| *at == path)
         .map(|(c, _)| c);
     if let Some(name) = setup_ui::wizard(p, existing, &path).await? {
-        eprintln!("{}", p.dim(&format!("  try it: thor -e {name} \"hello\"")));
+        say!("{}", p.dim(&format!("  try it: thor -e {name} \"hello\"")));
     }
     Ok(())
 }
@@ -1129,12 +1157,12 @@ fn endpoint_cmd(args: &Args, action: &EpCmd, p: Painter) -> anyhow::Result<()> {
             }
         }
     };
-    eprintln!("{}", p.dim(&format!("  {done} · {}", path.display())));
+    say!("{}", p.dim(&format!("  {done} · {}", path.display())));
     Ok(())
 }
 
 fn header(p: Painter, agent: &Agent, id: &str) {
-    eprintln!(
+    say!(
         "{} {}",
         p.red(&p.bold("thor")),
         p.dim(&format!(
@@ -1175,7 +1203,7 @@ fn print_help(p: Painter) {
     let cols = crossterm::terminal::size()
         .map(|(c, _)| c as usize)
         .unwrap_or(80);
-    eprintln!("{}", p.bold("  commands"));
+    say!("{}", p.bold("  commands"));
     for (name, args, desc) in prompt_ui::COMMANDS {
         let label = if args.is_empty() {
             format!("/{name}")
@@ -1184,7 +1212,7 @@ fn print_help(p: Painter) {
         };
         help_row(p, &label, desc, cols);
     }
-    eprintln!("{}", p.bold("  keys"));
+    say!("{}", p.bold("  keys"));
     for (k, desc) in prompt_ui::KEYS {
         help_row(p, k, desc, cols);
     }
@@ -1203,7 +1231,7 @@ fn help_row(p: Painter, label: &str, desc: &str, cols: usize) {
         } else {
             " ".repeat(INDENT)
         };
-        eprintln!("{head}{}", p.dim(line));
+        say!("{head}{}", p.dim(line));
     }
 }
 
@@ -1229,13 +1257,13 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
 /// `/status`: the rows from `status_lines`.
 fn print_status(p: Painter, rows: &[(String, String)]) {
     for (k, v) in rows {
-        eprintln!("    {k:<12}  {}", p.dim(v));
+        say!("    {k:<12}  {}", p.dim(v));
     }
 }
 
 fn footer(p: Painter, agent: &Agent, id: &str, started: Instant) {
     let s = started.elapsed().as_secs();
-    eprintln!(
+    say!(
         "{}",
         p.dim(&format!(
             "{} in · {} out · {:02}:{:02}:{:02} · resume with thor --resume {id}",
@@ -1275,7 +1303,7 @@ fn tilde(path: &std::path::Path) -> String {
 fn print_endpoints(cfg: &Config, path: &std::path::Path, p: Painter) {
     let default = cfg.pick(None).map(|e| e.name.clone()).unwrap_or_default();
     let w = cfg.names().map(str::len).max().unwrap_or(4).max(4);
-    println!(
+    say_out!(
         "  {:<w$}  {:<9}  {}",
         p.dim("NAME"),
         p.dim("PROTOCOL"),
@@ -1287,14 +1315,14 @@ fn print_endpoints(cfg: &Config, path: &std::path::Path, p: Painter) {
         } else {
             " ".into()
         };
-        println!(
+        say_out!(
             "{mark} {:<w$}  {:<9}  {}",
             ep.name,
             protocol_name(ep),
             ep.base_url
         );
     }
-    println!(
+    say_out!(
         "{}",
         p.dim(&format!(
             "* default, set in {} · pick one with --endpoint NAME",
@@ -1311,7 +1339,7 @@ fn protocol_name(ep: &Endpoint) -> &'static str {
 }
 
 async fn self_test(cfg: &Config, p: Painter) -> anyhow::Result<()> {
-    eprintln!(
+    say!(
         "{}",
         p.dim("probing each endpoint with a fake key; no model calls")
     );
@@ -1326,7 +1354,7 @@ async fn self_test(cfg: &Config, p: Painter) -> anyhow::Result<()> {
                 p.red("ERR ")
             }
         };
-        eprintln!(
+        say!(
             "  {tag} {:<16} {} {}",
             pr.endpoint,
             pr.detail,
@@ -1345,7 +1373,7 @@ fn list_sessions(p: Painter) -> anyhow::Result<()> {
     let store = Store::open_default()?;
     let list = store.list();
     if list.is_empty() {
-        eprintln!("{}", p.dim("no saved sessions"));
+        say!("{}", p.dim("no saved sessions"));
     }
     for s in list {
         let when = s
@@ -1357,7 +1385,7 @@ fn list_sessions(p: Painter) -> anyhow::Result<()> {
             Some(h) => format!("  (held by {})", h.describe()),
             None => String::new(),
         };
-        println!(
+        say_out!(
             "{}  {}  {:<4}  {:<12}  {}{held}",
             s.id,
             when,
@@ -1396,7 +1424,7 @@ async fn update_cmd(
         } else {
             "run thor update to install it"
         };
-        eprintln!(
+        say!(
             "{}",
             p.dim(&format!(
                 "  {} is {} · running {now} · {note}",
@@ -1406,7 +1434,7 @@ async fn update_cmd(
         );
         return Ok(None);
     }
-    eprintln!(
+    say!(
         "{}",
         p.dim(&format!(
             "  looking up {} in github.com/{}…",
@@ -1416,7 +1444,7 @@ async fn update_cmd(
     );
     match update::update(&http, version).await {
         Ok(o) if o.up_to_date => {
-            eprintln!(
+            say!(
                 "{}",
                 p.dim(&format!(
                     "  already up to date: {now} is the latest release"
@@ -1426,7 +1454,7 @@ async fn update_cmd(
         }
         Ok(o) => {
             for path in &o.installed {
-                eprintln!(
+                say!(
                     "{}",
                     p.dim(&format!(
                         "  installed {} {} (the old one is kept as {}.previous)",
@@ -1436,7 +1464,7 @@ async fn update_cmd(
                     ))
                 );
             }
-            eprintln!(
+            say!(
                 "{}",
                 p.dim(&format!(
                     "  {} applies the next time thor (and thord) start · running {now} until then",
@@ -1446,7 +1474,7 @@ async fn update_cmd(
             Ok(Some(o.tag))
         }
         Err(e) => {
-            eprintln!("{} {e}", p.red("update failed:"));
+            say!("{} {e}", p.red("update failed:"));
             Ok(None)
         }
     }
@@ -1457,7 +1485,7 @@ fn effort_cmd(p: Painter, agent: &mut Agent, arg: Option<&str>) {
     let ep = &mut agent.endpoint;
     let levels = ep.effort_levels();
     if levels.is_empty() {
-        eprintln!(
+        say!(
             "{}",
             p.dim(&format!(
                 "  {} has no effort setting; nothing is sent",
@@ -1469,7 +1497,7 @@ fn effort_cmd(p: Painter, agent: &mut Agent, arg: Option<&str>) {
     match arg {
         None => {
             let now = ep.effort_sent().unwrap_or("default (the model decides)");
-            eprintln!(
+            say!(
                 "{}",
                 p.dim(&format!(
                     "  effort {now} · levels: {} · /effort LEVEL or /effort default",
@@ -1479,16 +1507,16 @@ fn effort_cmd(p: Painter, agent: &mut Agent, arg: Option<&str>) {
         }
         Some("default") => {
             ep.effort = None;
-            eprintln!(
+            say!(
                 "{}",
                 p.dim("  effort default (the model decides) for this session")
             );
         }
         Some(l) if levels.contains(&l) => {
             ep.effort = Some(l.to_owned());
-            eprintln!("{}", p.dim(&format!("  effort {l} for this session")));
+            say!("{}", p.dim(&format!("  effort {l} for this session")));
         }
-        Some(l) => eprintln!(
+        Some(l) => say!(
             "{} {} takes {}, or default; not {l}",
             p.red("error:"),
             ep.name,
@@ -1501,7 +1529,7 @@ fn effort_cmd(p: Painter, agent: &mut Agent, arg: Option<&str>) {
 fn fast_cmd(p: Painter, agent: &mut Agent, arg: Option<&str>) {
     let ep = &mut agent.endpoint;
     if !ep.fast_supported() {
-        eprintln!(
+        say!(
             "{}",
             p.dim(&format!(
                 "  fast mode is not offered by {} with {}",
@@ -1516,11 +1544,11 @@ fn fast_cmd(p: Painter, agent: &mut Agent, arg: Option<&str>) {
         Some("on") => true,
         Some("off") => false,
         Some(a) => {
-            eprintln!("{} /fast takes on or off, not {a}", p.red("error:"));
+            say!("{} /fast takes on or off, not {a}", p.red("error:"));
             return;
         }
     };
-    eprintln!(
+    say!(
         "{}",
         p.dim(&format!(
             "  fast mode {} for this session",
@@ -1764,8 +1792,12 @@ struct Cli {
     waiting: bool,
     /// Model text is mid-line on stdout.
     text_open: bool,
-    /// The full-screen layout, on an interactive terminal.
-    screen: Option<prompt_ui::Screen>,
+    /// The full-screen UI, on an interactive terminal. While it is up every
+    /// line printed with `say!` goes into its transcript.
+    screen: Option<tui::Session>,
+    /// Permission answers typed in the full-screen UI's box.
+    answers: mpsc::UnboundedReceiver<String>,
+    answer_tx: mpsc::UnboundedSender<String>,
     /// Description of each running `task` call, by call id.
     tasks: std::collections::HashMap<String, String>,
     /// Prompts sent this run, for up/down recall.
@@ -1808,6 +1840,7 @@ impl Cli {
                 }
             });
         }
+        let (answer_tx, answers) = mpsc::unbounded_channel();
         Self {
             p,
             interactive,
@@ -1816,6 +1849,8 @@ impl Cli {
             waiting: false,
             text_open: false,
             screen: None,
+            answers,
+            answer_tx,
             tasks: Default::default(),
             history: Vec::new(),
             fields: Vec::new(),
@@ -1881,7 +1916,7 @@ impl Cli {
             self.holding = holding::Holding::CutOff { by };
         }
         let claimed = self.holding.claimed().unwrap_or_default();
-        eprintln!(
+        say!(
             "{}",
             self.p.red(&format!(
                 "  CUT OFF - {claimed} · the running {what} was aborted · {}",
@@ -1905,7 +1940,7 @@ impl Cli {
         {
             self.rec_failed = true;
             self.end_text();
-            eprintln!(
+            say!(
                 "{} could not save the session's events: {e}",
                 self.p.red("error:")
             );
@@ -1945,8 +1980,8 @@ impl Cli {
     }
 
     fn show(&self) {
-        if let Some(sc) = &self.screen {
-            let _ = sc.show(self.p, &self.state, &self.fields);
+        if self.screen.is_some() {
+            tui::set_panel(self.state.clone(), self.fields.clone());
         }
     }
 
@@ -1969,13 +2004,24 @@ impl Cli {
     /// Ask whether to start the servers in a project `.mcp.json`.
     async fn confirm_project_mcp(&mut self, u: &mcp::Untrusted) -> bool {
         let p = self.p;
-        eprintln!(
+        say!(
             "  {} {} wants to start MCP servers:",
             p.red_tag(" MCP "),
             tilde(&u.path)
         );
         for (name, target) in &u.servers {
-            eprintln!("        {name}  {}", p.dim(target));
+            say!("        {name}  {}", p.dim(target));
+        }
+        if self.screen.is_some() {
+            let rows = [
+                "yes - trust this file and start them".to_owned(),
+                "no - skip them this time".to_owned(),
+            ];
+            let title = "They run as you, outside the sandbox. Trust this file?";
+            return matches!(
+                tokio::task::block_in_place(|| auth_ui::pick(p, title, &rows, 1)),
+                Ok(Some(0))
+            );
         }
         eprint!(
             "        they run as you, outside the sandbox. trust this file? {} yes {} no {} ",
@@ -1985,7 +2031,7 @@ impl Cli {
         );
         let _ = std::io::stderr().flush();
         let answer = tokio::select! {
-            l = self.lines.recv() => l.unwrap_or_default(),
+            l = self.next_line() => l.unwrap_or_default(),
             _ = tokio::signal::ctrl_c() => String::new(),
         };
         matches!(answer.trim(), "y" | "yes")
@@ -1994,11 +2040,7 @@ impl Cli {
     async fn read_prompt(&mut self) -> Option<String> {
         self.sync_holding();
         let state = self.holding.state().unwrap_or(prompt_ui::State::Ready);
-        if let Some(sc) = self
-            .screen
-            .as_mut()
-            .filter(|_| self.interactive && !self.waiting)
-        {
+        if self.screen.is_some() {
             let (p, hist, fields) = (self.p, self.history.clone(), self.fields.clone());
             self.state = state.clone();
             // While waiting for keys, notice a claim from another device and
@@ -2018,11 +2060,11 @@ impl Cli {
             };
             let fields = self.fields.clone();
             let line = match tokio::task::block_in_place(|| {
-                prompt_ui::read(p, &hist, &state, &fields, sc, &mut recheck)
+                prompt_ui::read(p, &hist, &state, &fields, &mut recheck)
             }) {
                 Ok(l) => l,
                 Err(e) => {
-                    eprintln!("{} {e}", p.red("error:"));
+                    say!("{} {e}", p.red("error:"));
                     None
                 }
             };
@@ -2048,13 +2090,13 @@ impl Cli {
             // ctrl-c never quits: drop the line and prompt again.
             tokio::select! {
                 l = self.next_line() => return l.map(|s| s.trim_end_matches(['\n', '\r']).to_owned()),
-                _ = tokio::signal::ctrl_c() => eprintln!("{}", self.p.dim("  ctrl-c never quits · /quit or ctrl-d to leave")),
+                _ = tokio::signal::ctrl_c() => say!("{}", self.p.dim("  ctrl-c never quits · /quit or ctrl-d to leave")),
                 by = lost => {
                     if !self.sync_holding() {
                         self.holding = holding::Holding::CutOff { by };
                     }
                     let claimed = self.holding.claimed().unwrap_or_default();
-                    eprintln!("\r\x1b[2K{}", self.p.red(&format!("  CUT OFF - {claimed} · {}", holding::WAY_BACK)));
+                    say!("\r\x1b[2K{}", self.p.red(&format!("  CUT OFF - {claimed} · {}", holding::WAY_BACK)));
                 }
             }
         }
@@ -2062,10 +2104,39 @@ impl Cli {
 
     fn end_text(&mut self) {
         if self.text_open {
-            println!();
+            say_out!();
             let _ = std::io::stdout().flush();
             self.text_open = false;
         }
+    }
+
+    /// Wait for an answer typed in the full-screen UI's box.
+    async fn ask_in_box(&mut self, ask: &Ask) -> Decision {
+        let p = self.p;
+        say!(
+            "        {}",
+            p.dim(&format!(
+                "answer in the box: a allow once · A always allow {} · d deny",
+                ask.always_pattern
+            ))
+        );
+        tui::ask_begin();
+        let d = loop {
+            let Some(line) = self.answers.recv().await else {
+                break Decision::Deny;
+            };
+            if let Some(d) = parse_answer(&line) {
+                say!("        {} {}", p.red("›"), line.trim());
+                break d;
+            }
+            say!(
+                "        {}",
+                p.dim(&format!("{:?} is not an answer · a, A or d", line.trim()))
+            );
+        };
+        tui::ask_end();
+        self.set_state(prompt_ui::State::Thinking);
+        d
     }
 }
 
@@ -2076,8 +2147,7 @@ impl Host for Cli {
         match ev {
             EventKind::TextDelta { text } => {
                 self.set_state(prompt_ui::State::Replying);
-                print!("{text}");
-                let _ = std::io::stdout().flush();
+                tui::text_out(&text);
                 self.text_open = !text.ends_with('\n');
             }
             EventKind::ToolCall {
@@ -2091,12 +2161,14 @@ impl Host for Cli {
                     self.tasks.insert(call_id, summary.clone());
                 }
                 self.set_state(prompt_ui::State::Tool(tool.clone()));
-                eprintln!("  {} {}", p.red(&format!("{tool:<5}")), one_line(&summary));
+                say!("  {} {}", p.red(&format!("{tool:<5}")), one_line(&summary));
+                tui::render_now();
             }
             EventKind::ToolResult { ok, summary, .. } => {
                 let s = format!("        {}", one_line(&summary));
-                eprintln!("{}", if ok { p.dim(&s) } else { p.red(&s) });
+                say!("{}", if ok { p.dim(&s) } else { p.red(&s) });
                 self.set_state(prompt_ui::State::Thinking);
+                tui::render_now();
             }
             EventKind::Usage { input_tokens, .. } => {
                 if let Some(f) = self.fields.iter_mut().find(|f| f.label == "CONTEXT") {
@@ -2115,7 +2187,7 @@ impl Host for Cli {
                     Some(r) => format!("rule {r}"),
                     None => "no rule matched".into(),
                 };
-                eprintln!(
+                say!(
                     "  {} {tool} {}  {}",
                     p.red_tag(" ASK "),
                     one_line(&summary),
@@ -2125,7 +2197,7 @@ impl Host for Cli {
             }
             EventKind::Error { message } => {
                 self.end_text();
-                eprintln!("{} {message}", p.red("error:"));
+                say!("{} {message}", p.red("error:"));
             }
             EventKind::Compacted {
                 before_tokens,
@@ -2137,7 +2209,7 @@ impl Host for Cli {
                     *f = context_field(0, self.window);
                 }
                 self.show();
-                eprintln!(
+                say!(
                     "{}",
                     p.dim(&compacted_line(before_tokens, after_messages, &strategy))
                 );
@@ -2150,7 +2222,7 @@ impl Host for Cli {
                     .map(String::as_str)
                     .unwrap_or("task");
                 if let Some((line, ok)) = subagent_line(label, &event) {
-                    eprintln!("{}", if ok { p.dim(&line) } else { p.red(&line) });
+                    say!("{}", if ok { p.dim(&line) } else { p.red(&line) });
                 }
             }
             _ => {}
@@ -2161,8 +2233,11 @@ impl Host for Cli {
         Box::pin(async move {
             let p = self.p;
             if !self.interactive {
-                eprintln!("{}", p.dim("        denied: no terminal to ask on (add an allow rule to permissions.toml)"));
+                say!("{}", p.dim("        denied: no terminal to ask on (add an allow rule to permissions.toml)"));
                 return Decision::Deny;
+            }
+            if self.screen.is_some() {
+                return self.ask_in_box(&ask).await;
             }
             loop {
                 eprint!(
@@ -2175,7 +2250,7 @@ impl Host for Cli {
                 );
                 let _ = std::io::stderr().flush();
                 let Some(line) = self.next_line().await else {
-                    eprintln!();
+                    say!();
                     return Decision::Deny;
                 };
                 if let Some(d) = parse_answer(&line) {
@@ -2195,9 +2270,9 @@ fn auth_cmd(cfg: &Config, action: Option<AuthCmd>, p: Painter) -> anyhow::Result
         Some(AuthCmd::Logout { name }) => {
             cfg.endpoint(&name)?;
             if thor_core::auth::remove(&name)? {
-                eprintln!("removed the saved key for {name}");
+                say!("removed the saved key for {name}");
             } else {
-                eprintln!("{name} has no saved key");
+                say!("{name} has no saved key");
             }
         }
         Some(AuthCmd::Set { name: Some(name) }) if !tty => {
@@ -2205,7 +2280,7 @@ fn auth_cmd(cfg: &Config, action: Option<AuthCmd>, p: Painter) -> anyhow::Result
             let mut key = String::new();
             std::io::Read::read_to_string(&mut std::io::stdin(), &mut key)?;
             let path = thor_core::auth::set(&name, &key)?;
-            eprintln!("saved the key for {name} in {}", path.display());
+            say!("saved the key for {name} in {}", path.display());
         }
         Some(AuthCmd::Set { name: Some(name) }) => {
             auth_ui::set_key(p, cfg.endpoint(&name)?)?;

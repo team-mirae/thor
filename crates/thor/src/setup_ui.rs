@@ -2,6 +2,7 @@
 //! `thor.toml` from inside thor, instead of hand-editing TOML.
 
 use crate::auth_ui;
+use crate::tui::{say, say_out};
 use std::path::{Path, PathBuf};
 use thor_core::config::{Config, Endpoint, Protocol};
 use thor_core::setup::{self, NewEndpoint, Preset, PRESETS};
@@ -61,9 +62,9 @@ pub async fn wizard(p: Painter, cfg: Option<&Config>, path: &Path) -> anyhow::Re
         match block(|| auth_ui::read_secret(p, &format!("API key for {name}"), &hint))? {
             Some(k) => {
                 let at = thor_core::auth::set(&name, k.trim())?;
-                eprintln!("{}", p.dim(&format!("  key saved in {}", at.display())));
+                say!("{}", p.dim(&format!("  key saved in {}", at.display())));
             }
-            None => eprintln!("{}", p.dim(&format!("  no key saved · add one later with thor auth set {name}"))),
+            None => say!("{}", p.dim(&format!("  no key saved · add one later with thor auth set {name}"))),
         }
     }
 
@@ -87,13 +88,13 @@ pub async fn wizard(p: Painter, cfg: Option<&Config>, path: &Path) -> anyhow::Re
         key_required: ep.key_required,
     };
     setup::add_endpoint(path, &new, make_default)?;
-    eprintln!("{}", p.dim(&format!("  added {name} to {}{}", path.display(), if make_default { " as the default" } else { "" })));
+    say!("{}", p.dim(&format!("  added {name} to {}{}", path.display(), if make_default { " as the default" } else { "" })));
     Ok(Some(name))
 }
 
 /// Offer the endpoint's model list; fall back to typing one.
 pub async fn pick_model(p: Painter, ep: &Endpoint, suggested: &str) -> anyhow::Result<Option<String>> {
-    eprintln!("{}", p.dim("  fetching models…"));
+    say!("{}", p.dim("  fetching models…"));
     match thor_core::provider::list_models(&thor_core::http_client(), ep).await {
         Ok(mut ids) if !ids.is_empty() => {
             ids.sort();
@@ -107,7 +108,7 @@ pub async fn pick_model(p: Painter, ep: &Endpoint, suggested: &str) -> anyhow::R
             }
         }
         Ok(_) => {}
-        Err(e) => eprintln!("{}", p.dim(&format!("  could not list models: {}", thor_core::truncate(&e.to_string(), 160)))),
+        Err(e) => say!("{}", p.dim(&format!("  could not list models: {}", thor_core::truncate(&e.to_string(), 160)))),
     }
     let initial = if suggested.is_empty() { ep.model().to_owned() } else { suggested.to_owned() };
     Ok(block(|| auth_ui::read_text(p, "Model", "the id the endpoint expects", &initial))?.map(|m| m.trim().to_owned()))
@@ -131,17 +132,17 @@ fn check(cfg: Option<&Config>, ep: &Endpoint) -> anyhow::Result<()> {
 pub async fn print_models(p: Painter, ep: &Endpoint) -> anyhow::Result<()> {
     let ids = thor_core::provider::list_models(&thor_core::http_client(), ep).await?;
     if ids.is_empty() {
-        eprintln!("{}", p.dim("  the endpoint listed no models"));
+        say!("{}", p.dim("  the endpoint listed no models"));
     }
     for id in ids {
         let mark = if id == ep.model() { "*" } else { " " };
-        println!("{mark} {id}");
+        say_out!("{mark} {id}");
     }
     Ok(())
 }
 
 fn cancelled(p: Painter) -> anyhow::Result<Option<String>> {
-    eprintln!("{}", p.dim("  cancelled"));
+    say!("{}", p.dim("  cancelled"));
     Ok(None)
 }
 

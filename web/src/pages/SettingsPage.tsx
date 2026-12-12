@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
+import { DefaultsSection } from "../components/DefaultsSection";
 import { Segmented } from "../components/Segmented";
 import { LANGS, type Lang } from "../i18n";
+import { useAppData } from "../lib/data";
 import { formatDateTime, formatTime, timeZoneName } from "../lib/format";
 import { sendKeyLabel, useSettings, type SendWith, type SettingKey, type Theme } from "../lib/settings";
 
@@ -16,6 +18,7 @@ function useMinuteClock() {
 export function SettingsPage() {
   const { settings, set, t } = useSettings();
   const now = useMinuteClock();
+  const { endpoints } = useAppData();
 
   useEffect(() => {
     document.title = `${t("settings.title")} · thor`;
@@ -36,7 +39,8 @@ export function SettingsPage() {
         <h1>{t("settings.title")}</h1>
         <p className="lead">{t("settings.lead")}</p>
       </div>
-      <div className="card narrow">
+      <section className="card narrow" aria-labelledby="browser-title">
+        <h2 id="browser-title">{t("settings.browserTitle")}</h2>
         <div className="row">
           <span>{t("settings.theme")}</span>
           <Segmented<Theme>
@@ -81,7 +85,8 @@ export function SettingsPage() {
           </span>
           <span className="saved">{t("settings.fixed")}</span>
         </div>
-      </div>
+      </section>
+      <DefaultsSection onSaved={endpoints.reload} />
     </main>
   );
 }

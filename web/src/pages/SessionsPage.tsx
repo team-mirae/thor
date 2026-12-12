@@ -4,6 +4,7 @@ import { api, errorMessage } from "../api/client";
 import type { Decision } from "../api/types";
 import { Composer } from "../components/Composer";
 import { Feed } from "../components/Feed";
+import { HolderBanner } from "../components/HolderBanner";
 import { Rail } from "../components/Rail";
 import { Segmented } from "../components/Segmented";
 import { SessionList } from "../components/SessionList";
@@ -12,6 +13,7 @@ import { InlineError, Placeholder } from "../components/Status";
 import { useAppData } from "../lib/data";
 import { openPermission } from "../lib/feed";
 import { shortenHome } from "../lib/format";
+import { canAct, holderFromError } from "../lib/holder";
 import { useSettings } from "../lib/settings";
 import { useSessionStream } from "../lib/useSessionStream";
 
@@ -43,8 +45,13 @@ function SessionsIndex() {
 function SessionView({ id }: { id: string }) {
   const { t } = useSettings();
   const { endpoints, status, sessions } = useAppData();
-  const { feed, connection, loadError, setSession, retry } = useSessionStream(id);
+  const { feed, connection, loadError, setSession, retry, holder, cutOff, setHolder } = useSessionStream(id);
   const session = feed.session;
+  // Another client holds the session: this tab only watches.
+  const mayAct = canAct(holder);
+  const lockedNotice = mayAct || !holder
+    ? null
+    : t(cutOff ? "holder.composerCutOff" : "holder.composerHeld", { description: holder.description });
   const [switching, setSwitching] = useState(false);
   const [switchError, setSwitchError] = useState<string | null>(null);
   const [stopError, setStopError] = useState<string | null>(null);
@@ -56,7 +63,7 @@ function SessionView({ id }: { id: string }) {
 
   // Esc stops the running turn.
   useEffect(() => {
-    if (!active) return;
+    if (!active || !mayAct) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.isComposing) return;
       e.preventDefault();
@@ -68,7 +75,22 @@ function SessionView({ id }: { id: string }) {
 
   const stop = () => {
     setStopError(null);
-    api.stop(id).catch((e) => setStopError(errorMessage(e)));
+    api.stop(id).catch((e) => {
+      noteHolder(e);
+      setStopError(errorMessage(e));
+    });
+  };
+
+  /** A 409 from a mutating call carries who holds the session now. */
+  const noteHolder = (e: unknown) => {
+    const h = holderFromError(e);
+    if (h !== undefined) setHolder(h);
+  };
+
+  const claim = async () => {
+    const res = await api.claim(id);
+    setHolder(res.holder);
+    sessions.reload();
   };
 
   const switchTo = (name: string) => {
@@ -82,12 +104,17 @@ function SessionView({ id }: { id: string }) {
       },
       (e) => {
         setSwitching(false);
+        noteHolder(e);
         setSwitchError(errorMessage(e));
       },
     );
   };
 
-  const decide = (requestId: string, d: Decision) => api.decide(id, requestId, d);
+  const decide = (requestId: string, d: Decision) =>
+    api.decide(id, requestId, d).catch((e: unknown) => {
+      noteHolder(e);
+      throw e;
+    });
 
   if (loadError) {
     return (
@@ -131,7 +158,7 @@ function SessionView({ id }: { id: string }) {
               <Segmented
                 label={t("sessions.endpointsLabel")}
                 value={session?.endpoint}
-                disabled={switching || !session}
+                disabled={switching || !session || !mayAct}
                 onChange={switchTo}
                 options={eps.map((e) => ({
                   value: e.name,
@@ -145,7 +172,7 @@ function SessionView({ id }: { id: string }) {
             type="button"
             className="btn"
             onClick={stop}
-            disabled={!active}
+            disabled={!active || !mayAct}
             aria-keyshortcuts="Escape"
             title={t("sessions.stopLabel")}
           >
@@ -158,6 +185,7 @@ function SessionView({ id }: { id: string }) {
             </div>
           )}
         </header>
+        <HolderBanner holder={holder} cutOff={cutOff} onClaim={claim} />
         {connection === "loading" ? (
           <div className="feed">
             <Placeholder rows={5} />
@@ -165,8 +193,9 @@ function SessionView({ id }: { id: string }) {
         ) : (
           <Feed
             items={feed.items}
-            openRequestId={open?.requestId}
+            openRequestId={mayAct ? open?.requestId : undefined}
             onDecide={decide}
+            readOnly={!mayAct}
             empty={t("sessions.emptyFeed", { endpoint: session?.endpoint ?? "" })}
           />
         )}
@@ -175,7 +204,7 @@ function SessionView({ id }: { id: string }) {
             {t("sessions.reconnecting")}
           </p>
         )}
-        <Composer sessionId={id} state={session?.state} />
+        <Composer sessionId={id} state={session?.state} lockedNotice={lockedNotice} onHolder={setHolder} />
       </main>
       <Rail session={session} endpoint={endpoint} status={status.data} files={feed.filesRead} />
     </>

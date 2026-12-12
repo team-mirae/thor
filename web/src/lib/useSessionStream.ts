@@ -4,8 +4,9 @@
 
 import { useEffect, useReducer, useRef, useState } from "react";
 import { api, ApiError, errorMessage } from "../api/client";
-import type { Session, SessionEvent } from "../api/types";
+import type { Holder, Session, SessionEvent } from "../api/types";
 import { emptyFeed, feedReducer, type FeedState } from "./feed";
+import { freeHolder, isHolderChanged, nextHolderState, type HolderState } from "./holder";
 
 /** loading: GET /api/sessions/:id pending. connecting: stream opening. */
 export type Connection = "loading" | "connecting" | "live" | "reconnecting" | "closed";
@@ -14,8 +15,14 @@ export interface SessionStream {
   feed: FeedState;
   connection: Connection;
   loadError: { status: number; message: string } | null;
+  /** Who holds the session (null: free). */
+  holder: Holder;
+  /** This tab held the session and someone else took it. */
+  cutOff: boolean;
   /** Replace the session object (after POST /endpoint returns it). */
   setSession: (s: Session) => void;
+  /** Apply a holder learned from a claim response or a 409 body. */
+  setHolder: (h: Holder) => void;
   retry: () => void;
 }
 
@@ -24,11 +31,13 @@ export function useSessionStream(id: string | undefined): SessionStream {
   const [connection, setConnection] = useState<Connection>("loading");
   const [loadError, setLoadError] = useState<SessionStream["loadError"]>(null);
   const [attemptKey, setAttemptKey] = useState(0);
+  const [holderState, setHolderState] = useState<HolderState>(freeHolder);
   const lastSeq = useRef(0);
 
   useEffect(() => {
     dispatch({ type: "reset" });
     setLoadError(null);
+    setHolderState(freeHolder);
     lastSeq.current = 0;
     if (!id) {
       setConnection("closed");
@@ -49,12 +58,19 @@ export function useSessionStream(id: string | undefined): SessionStream {
         setConnection("live");
       };
       es.onmessage = (m: MessageEvent<string>) => {
-        let ev: SessionEvent;
+        let msg: unknown;
         try {
-          ev = JSON.parse(m.data) as SessionEvent;
+          msg = JSON.parse(m.data);
         } catch {
           return;
         }
+        // Not a sequenced event: never reaches the feed.
+        if (isHolderChanged(msg)) {
+          const next = msg.holder ?? null;
+          setHolderState((prev) => nextHolderState(prev, next));
+          return;
+        }
+        const ev = msg as SessionEvent;
         if (typeof ev.seq === "number") {
           if (ev.seq <= lastSeq.current) return;
           lastSeq.current = ev.seq;
@@ -76,6 +92,7 @@ export function useSessionStream(id: string | undefined): SessionStream {
       (detail) => {
         if (cancelled) return;
         dispatch({ type: "init", session: detail.session, events: detail.events });
+        setHolderState({ holder: detail.holder ?? detail.session.holder ?? null, cutOff: false });
         setConnection("connecting");
         for (const ev of detail.events) {
           if (typeof ev.seq === "number" && ev.seq > lastSeq.current) lastSeq.current = ev.seq;
@@ -100,7 +117,10 @@ export function useSessionStream(id: string | undefined): SessionStream {
     feed,
     connection,
     loadError,
+    holder: holderState.holder,
+    cutOff: holderState.cutOff,
     setSession: (s) => dispatch({ type: "session", session: s }),
+    setHolder: (h) => setHolderState((prev) => nextHolderState(prev, h)),
     retry: () => setAttemptKey((k) => k + 1),
   };
 }

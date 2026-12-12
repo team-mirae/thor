@@ -41,7 +41,7 @@ Every interface reads one config file, `thor.toml`, and saves sessions to one st
 
 Run `thor setup` (or `/setup` in a session). Pick a provider, confirm the URL, paste the key, and pick a model from the list the endpoint returns. It writes the endpoint into your config file, `$THOR_CONFIG` or else `~/.config/thor/thor.toml`, and keeps any comments already in it. An older `~/.config/thor/thord.toml` is renamed to `thor.toml` the first time thor, thord or `thor acp` starts; `/etc/thor/thord.toml` is still read as a last resort.
 
-Inside a session, `/providers` lists your endpoints with their model and key status; pick one to switch, or pick **+ add a provider…** to run the same setup. `/models` lists the current endpoint's models; the one you pick is used for this session only. Defaults are set in settings (`thor endpoints model NAME ID`), never from inside a session. `/providers NAME` and `/models ID` switch directly.
+Inside a session, `/providers` lists your endpoints with their model and key status; pick one to switch, or pick **+ add a provider…** to run the same setup. `/models` lists the current endpoint's models; the one you pick is used for this session only. Defaults (the default endpoint, and each endpoint's model, effort and fast mode) are set in **Settings** in the web UI or with `thor endpoints default NAME` / `thor endpoints model NAME ID`, never from inside a session. New sessions use them; running sessions keep theirs. `/providers NAME` and `/models ID` switch directly.
 
 Presets: Anthropic, OpenAI, OpenRouter, Google Gemini, Groq, Mistral, xAI, DeepSeek, Ollama, and custom OpenAI- or Anthropic-compatible endpoints.
 
@@ -79,11 +79,21 @@ api_key_env = "ANTHROPIC_API_KEY"
 
 `thor` takes the whole terminal. The conversation scrolls at the top; the message box is pinned near the bottom, and the status panel sits under it, always on screen, including while the agent works. Every reading has a label and a word, never just a colour: `STATE ● READY`, `MODEL`, `PROVIDER`, `EFFORT`, `FAST`, `KEY ● SET`, `DIR`, `CONTEXT … % full`, `SANDBOX ● ON`, `MCP`, `SESSION`, `VERSION`. A reading that does not apply says `N/A` and why.
 
-- Type `/` for the command menu: `/providers`, `/models`, `/effort LEVEL`, `/fast on|off`, `/auth`, `/setup`, `/update`, `/compact`, `/clear`, `/status`, `/help`, `/quit`.
+- Type `/` for the command menu: `/providers`, `/models`, `/effort LEVEL`, `/fast on|off`, `/auth`, `/setup`, `/update`, `/compact`, `/clear`, `/claim`, `/new`, `/status`, `/help`, `/quit`.
 - **ctrl-c** aborts the model's turn and never quits thor. **ctrl-d** or `/quit` leaves.
 - The UI paints the terminal's background ink (#15171A) and text paper (#F6F5F2), and gives the terminal its own colours back on exit. Set `theme = "terminal"` in `thor.toml` to keep your terminal theme. Terminals that ignore OSC 10/11 (macOS Terminal.app) keep their own background.
 
 Effort is sent as `output_config.effort` (Anthropic) or `reasoning_effort` (OpenAI and OpenRouter); fast mode as `speed: "fast"` with the `fast-mode-2026-02-01` beta (Claude Opus 5.5, Fable 5.2, Mythos 5.2) or `service_tier: "fast"` (OpenAI). Set defaults per endpoint with `effort = "high"` and `fast = true`.
+
+## One session, one holder
+
+A session is held by one client at a time, for as long as it has it open: a `thor` run, a browser tab, or an editor session over `thor acp`. Nothing is shared behind your back. Another device that wants the session **claims** it, which cuts the old holder off at once: its running turn is aborted (recorded as stopped), it writes nothing more, and it says who took the session and how to take it back.
+
+- `thor` holds its session for the whole run. `thor --resume ID` on a session held elsewhere shows who holds it and asks `claim it? [y/N]` (add `--claim` to answer yes without a terminal). The status panel's `HOLDER` reading says `YOU - this terminal since 15:04`, or `CUT OFF - claimed by web (Safari) at 15:12`; then `/claim` takes it back and `/new` starts a fresh session.
+- The web UI lets you view any session. While another client holds it, a banner says who, and the message box, stop, endpoint switch and permission buttons are disabled until you press **Claim this session**.
+- An editor (`thor acp`) claims the session it loads; if another device claims it back, the running prompt is cancelled and later prompts say who holds it.
+
+The record is `<id>.lock` next to the session; a holder refreshes it every 5 s, and a lease whose process is gone or whose heartbeat is older than 20 s is free. See [docs/api.md](docs/api.md).
 
 ## Updating
 

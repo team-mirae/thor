@@ -12,8 +12,14 @@
 //! (`thor_core::store`): `session/new` saves one there, every event of a
 //! prompt turn is appended to its log, and `session/load` opens any session
 //! in the store (started in the terminal, the web UI or an editor) and
-//! replays it as `session/update` notifications. A prompt on a session that
-//! another interface is running is refused with a JSON-RPC error.
+//! replays it as `session/update` notifications.
+//!
+//! Each open session is held (`thor_core::lease`): `session/new` takes the
+//! new session and `session/load` claims the stored one even if another
+//! device holds it (loading is the user's explicit intent; a note says whom
+//! it was claimed from). If another device claims it back, a running prompt
+//! is cancelled (`stopReason: cancelled`) and later prompts get a JSON-RPC
+//! error naming the new holder and saying to load the session again.
 //! The agent sends `session/update` notifications and asks the client
 //! `session/request_permission`. Sessions run concurrently: each prompt runs
 //! in its own task, and client responses are routed back by id.
@@ -34,10 +40,11 @@ use thor_core::agent::{Agent, Ask, Host};
 use thor_core::compact::Compaction;
 use thor_core::config::{Config, Endpoint};
 use thor_core::events::{Decision, EventKind, StopReason};
+use thor_core::lease::{Holder, Lease, LeaseState, Watch};
 use thor_core::mcp::{self, McpClients, ServerConfig, ServerEntry};
 use thor_core::permissions::Rules;
 use thor_core::reqwest;
-use thor_core::store::{Interface, Meta, Recorder, Saved, State, Store};
+use thor_core::store::{Interface, Meta, Recorder, Saved, State, Store, StoreError};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -59,9 +66,15 @@ pub async fn serve(cfg: Config, endpoint: Option<String>) -> anyhow::Result<()> 
     let ep = cfg.pick(endpoint.as_deref())?.clone();
     let rules = Rules::load_user()?;
     let store = Store::open_default()?;
-    eprintln!("thor acp: endpoint {} (model {}) · sessions {}", ep.name, ep.model(), store.dir().display());
+    eprintln!(
+        "thor acp: endpoint {} (model {}) · sessions {}",
+        ep.name,
+        ep.model(),
+        store.dir().display()
+    );
     let configured = cfg.mcp_servers.clone();
-    let mcp_config: McpConfig = Arc::new(move |cwd| mcp::load(&configured, Some(cwd), &mcp::Trust::load_user()));
+    let mcp_config: McpConfig =
+        Arc::new(move |cwd| mcp::load(&configured, Some(cwd), &mcp::Trust::load_user()));
     let setup = Setup {
         http: thor_core::http_client(),
         endpoint: ep,
@@ -96,7 +109,15 @@ where
 {
     let (tx, rx) = mpsc::unbounded_channel();
     let writer_task = tokio::spawn(write_loop(writer, rx));
-    let Setup { http, endpoint, endpoints, rules, mcp_config, compaction, store } = setup;
+    let Setup {
+        http,
+        endpoint,
+        endpoints,
+        rules,
+        mcp_config,
+        compaction,
+        store,
+    } = setup;
     let server = Arc::new(Server {
         out: tx,
         http,
@@ -109,6 +130,7 @@ where
         pending: Mutex::default(),
         next_id: AtomicU64::new(0),
         sessions: Mutex::default(),
+        editor: Mutex::default(),
     });
     let mut turns = JoinSet::new();
     let mut lines = BufReader::new(reader).lines();
@@ -129,6 +151,10 @@ where
         }
     };
     turns.shutdown().await;
+    // Free the sessions this editor held at once, for other devices.
+    for session in lock(&server.sessions).values() {
+        session.lease.release();
+    }
     // Dropping the last sender ends the writer once it has flushed everything.
     drop(server);
     let write_result = writer_task.await?;
@@ -139,7 +165,10 @@ where
 
 /// Write each message as one line. Compact `serde_json` output never
 /// contains a raw newline (newlines inside strings are escaped).
-async fn write_loop<W: AsyncWrite + Unpin>(mut w: W, mut rx: mpsc::UnboundedReceiver<Value>) -> std::io::Result<()> {
+async fn write_loop<W: AsyncWrite + Unpin>(
+    mut w: W,
+    mut rx: mpsc::UnboundedReceiver<Value>,
+) -> std::io::Result<()> {
     while let Some(msg) = rx.recv().await {
         let mut line = msg.to_string();
         line.push('\n');
@@ -161,7 +190,10 @@ struct RpcError {
 
 impl RpcError {
     fn new(code: i64, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
+        Self {
+            code,
+            message: message.into(),
+        }
     }
 
     fn invalid_params(message: impl Into<String>) -> Self {
@@ -172,17 +204,29 @@ impl RpcError {
 fn response(id: Value, result: Result<Value, RpcError>) -> Value {
     match result {
         Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
-        Err(e) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": e.code, "message": e.message}}),
+        Err(e) => {
+            json!({"jsonrpc": "2.0", "id": id, "error": {"code": e.code, "message": e.message}})
+        }
     }
 }
 
 /// One incoming line, sorted by JSON-RPC message type.
 #[derive(Debug, PartialEq)]
 enum Incoming {
-    Request { id: Value, method: String, params: Value },
-    Notification { method: String, params: Value },
+    Request {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+    Notification {
+        method: String,
+        params: Value,
+    },
     /// A reply to one of our requests; `Err` carries the `error` object.
-    Response { id: Value, result: Result<Value, Value> },
+    Response {
+        id: Value,
+        result: Result<Value, Value>,
+    },
     Invalid,
 }
 
@@ -191,12 +235,28 @@ fn classify(msg: &Value) -> Incoming {
         return Incoming::Invalid;
     }
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
-    match (msg.get("method").and_then(Value::as_str), msg.get("id").cloned()) {
-        (Some(m), Some(id)) => Incoming::Request { id, method: m.to_owned(), params },
-        (Some(m), None) => Incoming::Notification { method: m.to_owned(), params },
+    match (
+        msg.get("method").and_then(Value::as_str),
+        msg.get("id").cloned(),
+    ) {
+        (Some(m), Some(id)) => Incoming::Request {
+            id,
+            method: m.to_owned(),
+            params,
+        },
+        (Some(m), None) => Incoming::Notification {
+            method: m.to_owned(),
+            params,
+        },
         (None, Some(id)) => match (msg.get("result"), msg.get("error")) {
-            (Some(r), _) => Incoming::Response { id, result: Ok(r.clone()) },
-            (None, Some(e)) => Incoming::Response { id, result: Err(e.clone()) },
+            (Some(r), _) => Incoming::Response {
+                id,
+                result: Ok(r.clone()),
+            },
+            (None, Some(e)) => Incoming::Response {
+                id,
+                result: Err(e.clone()),
+            },
             (None, None) => Incoming::Invalid,
         },
         (None, None) => Incoming::Invalid,
@@ -219,13 +279,18 @@ fn initialize_result() -> Value {
 /// The user's text from an ACP prompt: text blocks concatenated in order.
 /// Resource links (which every agent must accept) are given as their URI.
 fn prompt_text(prompt: &Value) -> Result<String, RpcError> {
-    let blocks = prompt.as_array().ok_or_else(|| RpcError::invalid_params("prompt must be an array"))?;
+    let blocks = prompt
+        .as_array()
+        .ok_or_else(|| RpcError::invalid_params("prompt must be an array"))?;
     let mut text = String::new();
     for b in blocks {
         match b["type"].as_str() {
             Some("text") => text.push_str(b["text"].as_str().unwrap_or_default()),
             Some("resource_link") => text.push_str(b["uri"].as_str().unwrap_or_default()),
-            other => eprintln!("thor acp: ignoring prompt block of type {}", other.unwrap_or("?")),
+            other => eprintln!(
+                "thor acp: ignoring prompt block of type {}",
+                other.unwrap_or("?")
+            ),
         }
     }
     if text.trim().is_empty() {
@@ -241,7 +306,12 @@ fn acp_mcp_servers(v: &Value) -> Vec<ServerEntry> {
         v.as_array()
             .into_iter()
             .flatten()
-            .filter_map(|p| Some((p["name"].as_str()?.to_owned(), p["value"].as_str()?.to_owned())))
+            .filter_map(|p| {
+                Some((
+                    p["name"].as_str()?.to_owned(),
+                    p["value"].as_str()?.to_owned(),
+                ))
+            })
             .collect()
     };
     let mut out = Vec::new();
@@ -253,7 +323,12 @@ fn acp_mcp_servers(v: &Value) -> Vec<ServerEntry> {
         let config = match s["type"].as_str() {
             None | Some("stdio") => ServerConfig {
                 command: s["command"].as_str().map(str::to_owned),
-                args: s["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(str::to_owned)).collect(),
+                args: s["args"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|a| a.as_str().map(str::to_owned))
+                    .collect(),
                 env: pairs(&s["env"]),
                 ..Default::default()
             },
@@ -268,7 +343,11 @@ fn acp_mcp_servers(v: &Value) -> Vec<ServerEntry> {
                 continue;
             }
         };
-        out.push(ServerEntry { name: name.to_owned(), source: mcp::Source::Client, config });
+        out.push(ServerEntry {
+            name: name.to_owned(),
+            source: mcp::Source::Client,
+            config,
+        });
     }
     out
 }
@@ -318,7 +397,9 @@ fn tool_call_started(call_id: &str, tool: &str, summary: &str, input: &Value, cw
 
 /// The note shown in the agent's message stream when the history was compacted.
 fn compacted_note(before_tokens: u64, after_messages: usize, strategy: &str) -> String {
-    format!("\n\n[context compacted ({strategy}): {before_tokens} tokens → {after_messages} messages]\n\n")
+    format!(
+        "\n\n[context compacted ({strategy}): {before_tokens} tokens → {after_messages} messages]\n\n"
+    )
 }
 
 fn tool_call_finished(call_id: &str, ok: bool, output: &str) -> Value {
@@ -373,9 +454,15 @@ struct Server {
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, Value>>>>,
     next_id: AtomicU64,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    /// The editor's name from `initialize` (`clientInfo.name`), for labels.
+    editor: Mutex<Option<String>>,
 }
 
 struct Session {
+    /// This editor session's hold on the stored session; writes check it.
+    lease: Arc<Lease>,
+    /// Keeps the lease alive and notices a claim from another device.
+    watch: Watch,
     agent: Arc<tokio::sync::Mutex<Agent>>,
     /// Set while a prompt runs; firing it stops the turn.
     cancel: Mutex<Option<oneshot::Sender<()>>>,
@@ -386,18 +473,32 @@ struct Session {
 }
 
 impl Session {
+    /// Append an event to the log; nothing is written once another device
+    /// claimed the session.
     fn record(&self, ev: EventKind) {
-        if let Err(e) = lock(&self.rec).record(ev) {
-            eprintln!("thor acp: could not save an event: {e}");
+        match lock(&self.rec).record(ev) {
+            Ok(_) | Err(StoreError::CutOff { .. }) => {}
+            Err(e) => eprintln!("thor acp: could not save an event: {e}"),
         }
     }
 
-    /// Save the metadata (updated from the agent) and history.
-    fn save(&self, store: &Store, agent: &Agent) {
+    /// Save the metadata (updated from the agent) and history, if still held.
+    fn save(&self, agent: &Agent) {
         let mut meta = lock(&self.meta);
         meta.update_from(agent);
-        if let Err(e) = store.save(&Saved { session: meta.clone(), history: agent.history.clone() }) {
-            eprintln!("thor acp: could not save session {}: {e}", meta.id);
+        match self.lease.save(&Saved {
+            session: meta.clone(),
+            history: agent.history.clone(),
+        }) {
+            Ok(()) | Err(StoreError::CutOff { .. }) => {}
+            Err(e) => eprintln!("thor acp: could not save session {}: {e}", meta.id),
+        }
+    }
+
+    /// Stop the running prompt, if any.
+    fn cancel(&self) {
+        if let Some(tx) = lock(&self.cancel).take() {
+            let _ = tx.send(());
         }
     }
 }
@@ -421,7 +522,10 @@ impl Server {
         let msg: Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(e) => {
-                self.send(response(Value::Null, Err(RpcError::new(PARSE_ERROR, format!("parse error: {e}")))));
+                self.send(response(
+                    Value::Null,
+                    Err(RpcError::new(PARSE_ERROR, format!("parse error: {e}"))),
+                ));
                 return;
             }
         };
@@ -431,7 +535,10 @@ impl Server {
             Incoming::Response { id, result } => self.client_reply(&id, result),
             Incoming::Invalid => {
                 let id = msg.get("id").cloned().unwrap_or(Value::Null);
-                self.send(response(id, Err(RpcError::new(INVALID_REQUEST, "invalid request"))));
+                self.send(response(
+                    id,
+                    Err(RpcError::new(INVALID_REQUEST, "invalid request")),
+                ));
             }
         }
     }
@@ -441,32 +548,43 @@ impl Server {
             "initialize" => {
                 let theirs = params["protocolVersion"].as_u64();
                 if theirs != Some(PROTOCOL_VERSION) {
-                    eprintln!("thor acp: client asked for protocol {theirs:?}; offering {PROTOCOL_VERSION}");
+                    eprintln!(
+                        "thor acp: client asked for protocol {theirs:?}; offering {PROTOCOL_VERSION}"
+                    );
+                }
+                if let Some(name) = params["clientInfo"]["title"]
+                    .as_str()
+                    .or(params["clientInfo"]["name"].as_str())
+                {
+                    *lock(&self.editor) = Some(name.to_owned());
                 }
                 Ok(initialize_result())
             }
             "authenticate" => Ok(json!({})),
             "session/new" => match self.prepare_session(params) {
-                Ok((cwd, servers)) if servers.is_empty() => Ok(self.add_session(cwd, None)),
+                Ok((cwd, servers)) if servers.is_empty() => self.add_session(cwd, None),
                 Ok((cwd, servers)) => {
                     // Starting servers can take a while; reply from a task.
                     let server = self.clone();
                     turns.spawn(async move {
                         let mcp = server.start_servers(cwd.clone(), servers).await;
                         let result = server.add_session(cwd, mcp);
-                        server.send(response(id, Ok(result)));
+                        server.send(response(id, result));
                     });
                     return;
                 }
                 Err(e) => Err(e),
             },
-            "session/load" => match self.prepare_session(params).and_then(|(cwd, servers)| Ok((self.saved(params)?, cwd, servers))) {
+            "session/load" => match self
+                .prepare_session(params)
+                .and_then(|(cwd, servers)| Ok((self.saved(params)?, cwd, servers)))
+            {
                 Ok((saved, cwd, servers)) => {
                     // Starting servers can take a while; reply from a task.
                     let server = self.clone();
                     turns.spawn(async move {
                         let mcp = server.start_servers(cwd.clone(), servers).await;
-                        let result = server.load_session(saved, cwd, mcp);
+                        let result = server.load_session(&saved.session.id, cwd, mcp);
                         server.send(response(id, result));
                     });
                     return;
@@ -477,34 +595,49 @@ impl Server {
                 Ok(()) => return, // the turn task replies
                 Err(e) => Err(e),
             },
-            _ => Err(RpcError::new(METHOD_NOT_FOUND, format!("method not found: {method}"))),
+            _ => Err(RpcError::new(
+                METHOD_NOT_FOUND,
+                format!("method not found: {method}"),
+            )),
         };
         self.send(response(id, result));
     }
 
     /// Check `session/new` and gather the MCP servers it should start.
     fn prepare_session(&self, params: &Value) -> Result<(PathBuf, Vec<ServerEntry>), RpcError> {
-        let cwd = params["cwd"].as_str().ok_or_else(|| RpcError::invalid_params("cwd is required"))?;
+        let cwd = params["cwd"]
+            .as_str()
+            .ok_or_else(|| RpcError::invalid_params("cwd is required"))?;
         let cwd = PathBuf::from(cwd);
         if !cwd.is_absolute() {
             return Err(RpcError::invalid_params("cwd must be an absolute path"));
         }
         if !cwd.is_dir() {
-            return Err(RpcError::invalid_params(format!("cwd is not a directory: {}", cwd.display())));
+            return Err(RpcError::invalid_params(format!(
+                "cwd is not a directory: {}",
+                cwd.display()
+            )));
         }
         let mut loaded = (self.mcp_config)(&cwd);
         for p in &loaded.problems {
             eprintln!("thor acp: mcp: {p}");
         }
         if let Some(u) = &loaded.untrusted {
-            eprintln!("thor acp: mcp: {} is not trusted; skipped (run `thor mcp trust` there)", u.path.display());
+            eprintln!(
+                "thor acp: mcp: {} is not trusted; skipped (run `thor mcp trust` there)",
+                u.path.display()
+            );
         }
         loaded.add(acp_mcp_servers(&params["mcpServers"]));
         Ok((cwd, loaded.entries))
     }
 
     /// Start MCP servers for a session; None if there are none.
-    async fn start_servers(&self, cwd: PathBuf, servers: Vec<ServerEntry>) -> Option<Arc<McpClients>> {
+    async fn start_servers(
+        &self,
+        cwd: PathBuf,
+        servers: Vec<ServerEntry>,
+    ) -> Option<Arc<McpClients>> {
         if servers.is_empty() {
             return None;
         }
@@ -529,34 +662,94 @@ impl Server {
         agent
     }
 
-    /// A new session, saved to the shared store.
-    fn add_session(&self, cwd: PathBuf, mcp: Option<Arc<McpClients>>) -> Value {
-        let id = self.store.new_id();
-        let mut agent = self.new_agent(self.endpoint.clone(), cwd, mcp);
-        agent.session_id = id.clone();
-        let meta = Meta::new(&id, &agent.endpoint.name, agent.endpoint.model(), &agent.cwd, Interface::Acp);
-        let session = Session {
+    /// A holder record for an editor session in `cwd`: a client of its own,
+    /// so loading the same session again in this process cuts the old one off.
+    fn holder(&self, cwd: &Path) -> Holder {
+        let editor = lock(&self.editor)
+            .clone()
+            .unwrap_or_else(|| "editor".to_owned());
+        Holder::new(
+            thor_core::lease::new_client_id(),
+            Interface::Acp,
+            format!("{editor} in {}", super::tilde(cwd)),
+        )
+    }
+
+    /// Hold a session from now on: its watcher cancels a running prompt as
+    /// soon as another device claims it.
+    fn open(&self, lease: Lease, meta: Meta, agent: Agent) -> Arc<Session> {
+        let lease = Arc::new(lease);
+        let session = Arc::new(Session {
+            watch: Watch::start(lease.clone()),
+            rec: Mutex::new(Recorder::guarded(&self.store, lease.clone())),
+            lease,
             cancel: Mutex::new(None),
             meta: Mutex::new(meta),
-            rec: Mutex::new(Recorder::open(&self.store, &id)),
             agent: Arc::new(tokio::sync::Mutex::new(agent)),
-        };
+        });
+        let mut seen = session.watch.subscribe();
+        let weak = Arc::downgrade(&session);
+        tokio::spawn(async move {
+            // Ends when the session is dropped (its watcher stops).
+            while seen.changed().await.is_ok() {
+                if matches!(*seen.borrow(), LeaseState::Lost(_)) {
+                    if let Some(s) = weak.upgrade() {
+                        s.cancel();
+                    }
+                    break;
+                }
+            }
+        });
+        session
+    }
+
+    /// A new session, saved to the shared store and held by this editor.
+    fn add_session(&self, cwd: PathBuf, mcp: Option<Arc<McpClients>>) -> Result<Value, RpcError> {
+        let id = self.store.new_id();
+        let lease = self
+            .store
+            .acquire(&id, self.holder(&cwd))
+            .map_err(|e| RpcError::new(INTERNAL_ERROR, e.to_string()))?;
+        let mut agent = self.new_agent(self.endpoint.clone(), cwd, mcp);
+        agent.session_id = id.clone();
+        let meta = Meta::new(
+            &id,
+            &agent.endpoint.name,
+            agent.endpoint.model(),
+            &agent.cwd,
+            Interface::Acp,
+        );
+        let session = self.open(lease, meta, agent);
         if let Ok(agent) = session.agent.try_lock() {
-            session.save(&self.store, &agent);
+            session.save(&agent);
         }
-        lock(&self.sessions).insert(id.clone(), Arc::new(session));
-        json!({"sessionId": id})
+        lock(&self.sessions).insert(id.clone(), session);
+        Ok(json!({"sessionId": id}))
     }
 
     /// The stored session `session/load` asks for.
     fn saved(&self, params: &Value) -> Result<Saved, RpcError> {
-        let sid = params["sessionId"].as_str().ok_or_else(|| RpcError::invalid_params("sessionId is required"))?;
-        self.store.load(sid).map_err(|e| RpcError::invalid_params(format!("cannot load session {sid}: {e}")))
+        let sid = params["sessionId"]
+            .as_str()
+            .ok_or_else(|| RpcError::invalid_params("sessionId is required"))?;
+        self.store
+            .load(sid)
+            .map_err(|e| RpcError::invalid_params(format!("cannot load session {sid}: {e}")))
     }
 
-    /// Open a stored session and replay it to the client. A session started
-    /// elsewhere keeps its endpoint if it is configured here.
-    fn load_session(&self, saved: Saved, cwd: PathBuf, mcp: Option<Arc<McpClients>>) -> Result<Value, RpcError> {
+    /// Open a stored session and replay it to the client. Loading claims it,
+    /// even from another device that holds it (that one is cut off). A
+    /// session started elsewhere keeps its endpoint if it is configured here.
+    fn load_session(
+        &self,
+        sid: &str,
+        cwd: PathBuf,
+        mcp: Option<Arc<McpClients>>,
+    ) -> Result<Value, RpcError> {
+        let internal = |e: StoreError| RpcError::new(INTERNAL_ERROR, e.to_string());
+        let (lease, before) = self.store.claim(sid, self.holder(&cwd)).map_err(internal)?;
+        thor_core::lease::settle_after_claim(&lease).map_err(internal)?;
+        let saved = self.store.load(sid).map_err(internal)?;
         let sid = saved.session.id.clone();
         let endpoint = self
             .endpoints
@@ -566,18 +759,11 @@ impl Server {
             .unwrap_or_else(|| self.endpoint.clone());
         let mut agent = self.new_agent(endpoint, cwd.clone(), mcp);
         saved.restore_into(&mut agent);
-        let session = Session {
-            cancel: Mutex::new(None),
-            meta: Mutex::new(saved.session.clone()),
-            rec: Mutex::new(Recorder::open(&self.store, &sid)),
-            agent: Arc::new(tokio::sync::Mutex::new(agent)),
-        };
-        let replaced = lock(&self.sessions).insert(sid.clone(), Arc::new(session));
+        let session = self.open(lease, saved.session.clone(), agent);
+        let replaced = lock(&self.sessions).insert(sid.clone(), session);
         if let Some(old) = replaced {
             // Loaded again while a prompt ran: stop it.
-            if let Some(tx) = lock(&old.cancel).take() {
-                let _ = tx.send(());
-            }
+            old.cancel();
         }
         let events: Vec<EventKind> = match self.store.read_events(&sid) {
             evs if evs.is_empty() => thor_core::store::events_from_history(&saved.history),
@@ -586,11 +772,20 @@ impl Server {
         for update in replay_updates(events, &cwd) {
             self.notify_update(&sid, update);
         }
+        if let Some(h) = before {
+            let note = format!(
+                "\n\n[thor: claimed from {}; it was cut off and its running turn stopped]\n",
+                h.describe()
+            );
+            self.notify_update(&sid, text_chunk(&note));
+        }
         Ok(json!({}))
     }
 
     fn session(&self, params: &Value) -> Result<(String, Arc<Session>), RpcError> {
-        let sid = params["sessionId"].as_str().ok_or_else(|| RpcError::invalid_params("sessionId is required"))?;
+        let sid = params["sessionId"]
+            .as_str()
+            .ok_or_else(|| RpcError::invalid_params("sessionId is required"))?;
         let session = lock(&self.sessions)
             .get(sid)
             .cloned()
@@ -599,22 +794,32 @@ impl Server {
     }
 
     /// Check the prompt and start its turn in a task, which sends the reply.
-    fn start_prompt(self: &Arc<Self>, id: Value, params: &Value, turns: &mut JoinSet<()>) -> Result<(), RpcError> {
+    fn start_prompt(
+        self: &Arc<Self>,
+        id: Value,
+        params: &Value,
+        turns: &mut JoinSet<()>,
+    ) -> Result<(), RpcError> {
         let (sid, session) = self.session(params)?;
         let text = prompt_text(&params["prompt"])?;
-        let mut agent = session
-            .agent
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| RpcError::new(INVALID_REQUEST, "a prompt is already running in this session"))?;
-        // Another interface (thor in a terminal, the web UI) may be running it.
-        let turn_lock = self.store.lock(&sid, Interface::Acp).map_err(|e| RpcError::new(INVALID_REQUEST, e.to_string()))?;
+        // Another device (thor in a terminal, the web UI) may have claimed it.
+        session.lease.check().map_err(|e| {
+            RpcError::new(
+                INVALID_REQUEST,
+                format!("{e}; load the session again (session/load) to take it back"),
+            )
+        })?;
+        let mut agent = session.agent.clone().try_lock_owned().map_err(|_| {
+            RpcError::new(
+                INVALID_REQUEST,
+                "a prompt is already running in this session",
+            )
+        })?;
         // Installed before the task starts, so a cancel that follows at once is not lost.
         let (cancel_tx, cancel_rx) = oneshot::channel();
         *lock(&session.cancel) = Some(cancel_tx);
         let server = self.clone();
         turns.spawn(async move {
-            let _turn_lock = turn_lock;
             {
                 // Continue from whatever another interface saved since.
                 let mut rec = lock(&session.rec);
@@ -623,23 +828,30 @@ impl Server {
                 meta.state = State::Running;
                 meta.interface = Interface::Acp;
             }
-            session.save(&server.store, &agent);
+            session.save(&agent);
             let cwd = agent.cwd.clone();
             let mut host = AcpHost::new(server.clone(), session.clone(), sid, cwd);
             let result = run_turn(&mut agent, &text, &mut host, cancel_rx).await;
             let state = match &result {
                 Ok(stop) => {
                     session.record(EventKind::TurnDone { stop_reason: *stop });
-                    if *stop == StopReason::Stopped { State::Stopped } else { State::Idle }
+                    if *stop == StopReason::Stopped {
+                        State::Stopped
+                    } else {
+                        State::Idle
+                    }
                 }
                 Err(_) => State::Error,
             };
             lock(&session.meta).state = state;
-            session.save(&server.store, &agent);
+            session.save(&agent);
             // Clear while the agent is still locked, so a newer prompt's sender is never taken.
             lock(&session.cancel).take();
             drop(agent);
-            server.send(response(id, result.map(|stop| json!({"stopReason": stop_reason(stop)}))));
+            server.send(response(
+                id,
+                result.map(|stop| json!({"stopReason": stop_reason(stop)})),
+            ));
         });
         Ok(())
     }
@@ -682,7 +894,8 @@ impl Server {
         // Forget the id if this future is dropped (the turn was cancelled).
         let _guard = PendingGuard { server: self, id };
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
-        rx.await.unwrap_or_else(|_| Err(json!({"code": INTERNAL_ERROR, "message": "no reply"})))
+        rx.await
+            .unwrap_or_else(|_| Err(json!({"code": INTERNAL_ERROR, "message": "no reply"})))
     }
 }
 
@@ -739,25 +952,42 @@ struct Updates {
 
 impl Updates {
     fn new(cwd: PathBuf) -> Self {
-        Self { cwd, ..Default::default() }
+        Self {
+            cwd,
+            ..Default::default()
+        }
     }
 
     /// The update for one event, if it has one. `session_id` labels log lines.
     fn update(&mut self, session_id: &str, ev: EventKind) -> Option<Value> {
         Some(match ev {
             EventKind::TextDelta { text } => text_chunk(&text),
-            EventKind::ToolCall { call_id, tool, summary, input } => {
+            EventKind::ToolCall {
+                call_id,
+                tool,
+                summary,
+                input,
+            } => {
                 if tool == thor_core::subagent::TOOL {
                     self.tasks.insert(call_id.clone(), summary.clone());
                 }
                 self.open.push(call_id.clone());
                 tool_call_started(&call_id, &tool, &summary, &input, &self.cwd)
             }
-            EventKind::ToolResult { call_id, ok, output, .. } => {
+            EventKind::ToolResult {
+                call_id,
+                ok,
+                output,
+                ..
+            } => {
                 self.open.retain(|c| *c != call_id);
                 tool_call_finished(&call_id, ok, &output)
             }
-            EventKind::PermissionRequest { request_id, call_id, .. } => {
+            EventKind::PermissionRequest {
+                request_id,
+                call_id,
+                ..
+            } => {
                 self.asks.insert(request_id, call_id);
                 return None;
             }
@@ -765,19 +995,44 @@ impl Updates {
                 eprintln!("thor acp: {session_id}: {message}");
                 return None;
             }
-            EventKind::Compacted { before_tokens, after_messages, strategy } => {
-                text_chunk(&compacted_note(before_tokens, after_messages, &strategy))
-            }
+            EventKind::Compacted {
+                before_tokens,
+                after_messages,
+                strategy,
+            } => text_chunk(&compacted_note(before_tokens, after_messages, &strategy)),
             // A subagent's tool calls appear as tool calls of their own, with
             // ids `<task call>/<child call>` (the id its permission asks use).
-            EventKind::Subagent { call_id: task, event } => match *event {
-                EventKind::ToolCall { call_id, tool, summary, input } => {
+            EventKind::Subagent {
+                call_id: task,
+                event,
+            } => match *event {
+                EventKind::ToolCall {
+                    call_id,
+                    tool,
+                    summary,
+                    input,
+                } => {
                     let id = format!("{task}/{call_id}");
-                    let label = self.tasks.get(&task).map(String::as_str).unwrap_or(thor_core::subagent::TOOL);
+                    let label = self
+                        .tasks
+                        .get(&task)
+                        .map(String::as_str)
+                        .unwrap_or(thor_core::subagent::TOOL);
                     self.open.push(id.clone());
-                    tool_call_started(&id, &tool, &format!("[{label}] {summary}"), &input, &self.cwd)
+                    tool_call_started(
+                        &id,
+                        &tool,
+                        &format!("[{label}] {summary}"),
+                        &input,
+                        &self.cwd,
+                    )
                 }
-                EventKind::ToolResult { call_id, ok, output, .. } => {
+                EventKind::ToolResult {
+                    call_id,
+                    ok,
+                    output,
+                    ..
+                } => {
                     let id = format!("{task}/{call_id}");
                     self.open.retain(|c| *c != id);
                     tool_call_finished(&id, ok, &output)
@@ -794,7 +1049,10 @@ impl Updates {
 
     /// Finish every open tool call as failed.
     fn fail_open_calls(&mut self, why: &str) -> Vec<Value> {
-        std::mem::take(&mut self.open).iter().map(|c| tool_call_finished(c, false, why)).collect()
+        std::mem::take(&mut self.open)
+            .iter()
+            .map(|c| tool_call_finished(c, false, why))
+            .collect()
     }
 }
 
@@ -843,7 +1101,12 @@ struct AcpHost {
 
 impl AcpHost {
     fn new(server: Arc<Server>, session: Arc<Session>, session_id: String, cwd: PathBuf) -> Self {
-        Self { server, session, session_id, updates: Updates::new(cwd) }
+        Self {
+            server,
+            session,
+            session_id,
+            updates: Updates::new(cwd),
+        }
     }
 
     fn fail_open_calls(&mut self, why: &str) {
@@ -862,10 +1125,18 @@ impl Host for AcpHost {
     }
 
     fn ask(&mut self, ask: Ask) -> BoxFuture<'_, Decision> {
-        let call_id = self.updates.asks.remove(&ask.request_id).unwrap_or_else(|| ask.request_id.clone());
+        let call_id = self
+            .updates
+            .asks
+            .remove(&ask.request_id)
+            .unwrap_or_else(|| ask.request_id.clone());
         let params = permission_params(&self.session_id, &call_id, &ask);
         Box::pin(async move {
-            match self.server.call_client("session/request_permission", params).await {
+            match self
+                .server
+                .call_client("session/request_permission", params)
+                .await
+            {
                 Ok(result) => decision_from_outcome(&result),
                 Err(e) => {
                     eprintln!("thor acp: permission request failed: {e}");
@@ -887,20 +1158,37 @@ mod tests {
     #[test]
     fn classifies_messages() {
         assert_eq!(
-            classify(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}})),
-            Incoming::Request { id: json!(1), method: "initialize".into(), params: json!({"protocolVersion":1}) }
+            classify(
+                &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}})
+            ),
+            Incoming::Request {
+                id: json!(1),
+                method: "initialize".into(),
+                params: json!({"protocolVersion":1})
+            }
         );
         assert_eq!(
-            classify(&json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s"}})),
-            Incoming::Notification { method: "session/cancel".into(), params: json!({"sessionId":"s"}) }
+            classify(
+                &json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s"}})
+            ),
+            Incoming::Notification {
+                method: "session/cancel".into(),
+                params: json!({"sessionId":"s"})
+            }
         );
         assert_eq!(
             classify(&json!({"jsonrpc":"2.0","id":"a","result":{}})),
-            Incoming::Response { id: json!("a"), result: Ok(json!({})) }
+            Incoming::Response {
+                id: json!("a"),
+                result: Ok(json!({}))
+            }
         );
         assert_eq!(
             classify(&json!({"jsonrpc":"2.0","id":4,"error":{"code":-1}})),
-            Incoming::Response { id: json!(4), result: Err(json!({"code":-1})) }
+            Incoming::Response {
+                id: json!(4),
+                result: Err(json!({"code":-1}))
+            }
         );
         assert_eq!(classify(&json!([1])), Incoming::Invalid);
         assert_eq!(classify(&json!({"id":1})), Incoming::Invalid);
@@ -908,7 +1196,10 @@ mod tests {
 
     #[test]
     fn builds_responses() {
-        assert_eq!(response(json!(1), Ok(json!({}))), json!({"jsonrpc":"2.0","id":1,"result":{}}));
+        assert_eq!(
+            response(json!(1), Ok(json!({}))),
+            json!({"jsonrpc":"2.0","id":1,"result":{}})
+        );
         assert_eq!(
             response(json!("x"), Err(RpcError::new(METHOD_NOT_FOUND, "nope"))),
             json!({"jsonrpc":"2.0","id":"x","error":{"code":-32601,"message":"nope"}})
@@ -953,7 +1244,13 @@ mod tests {
 
     #[test]
     fn builds_tool_updates() {
-        let u = tool_call_started("c1", "edit", "edit src/a.rs", &json!({"path":"src/a.rs"}), Path::new("/w"));
+        let u = tool_call_started(
+            "c1",
+            "edit",
+            "edit src/a.rs",
+            &json!({"path":"src/a.rs"}),
+            Path::new("/w"),
+        );
         assert_eq!(u["sessionUpdate"], "tool_call");
         assert_eq!(u["kind"], "edit");
         assert_eq!(u["status"], "in_progress");
@@ -964,24 +1261,52 @@ mod tests {
             json!({"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"failed",
                    "content":[{"type":"content","content":{"type":"text","text":"boom"}}]})
         );
-        assert_eq!(text_chunk("hi"), json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}));
-        assert_eq!(compacted_note(1200, 4, "summary"), "\n\n[context compacted (summary): 1200 tokens → 4 messages]\n\n");
+        assert_eq!(
+            text_chunk("hi"),
+            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}})
+        );
+        assert_eq!(
+            compacted_note(1200, 4, "summary"),
+            "\n\n[context compacted (summary): 1200 tokens → 4 messages]\n\n"
+        );
     }
 
     #[test]
     fn maps_permission_outcomes() {
-        let ask = Ask { request_id: "p1".into(), tool: "bash".into(), summary: "ls".into(), always_pattern: "bash(ls *)".into() };
+        let ask = Ask {
+            request_id: "p1".into(),
+            tool: "bash".into(),
+            summary: "ls".into(),
+            always_pattern: "bash(ls *)".into(),
+        };
         let p = permission_params("s1", "c1", &ask);
         assert_eq!(p["toolCall"]["toolCallId"], "c1");
-        let kinds: Vec<_> = p["options"].as_array().unwrap().iter().map(|o| o["kind"].as_str().unwrap()).collect();
+        let kinds: Vec<_> = p["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["kind"].as_str().unwrap())
+            .collect();
         assert_eq!(kinds, ["allow_once", "allow_always", "reject_once"]);
 
         let sel = |id: &str| json!({"outcome":{"outcome":"selected","optionId":id}});
-        assert_eq!(decision_from_outcome(&sel("allow_once")), Decision::AllowOnce);
-        assert_eq!(decision_from_outcome(&sel("allow_always")), Decision::AllowAlways);
+        assert_eq!(
+            decision_from_outcome(&sel("allow_once")),
+            Decision::AllowOnce
+        );
+        assert_eq!(
+            decision_from_outcome(&sel("allow_always")),
+            Decision::AllowAlways
+        );
         assert_eq!(decision_from_outcome(&sel("reject_once")), Decision::Deny);
-        assert_eq!(decision_from_outcome(&sel("something_else")), Decision::Deny);
-        assert_eq!(decision_from_outcome(&json!({"outcome":{"outcome":"cancelled"}})), Decision::Deny);
+        assert_eq!(
+            decision_from_outcome(&sel("something_else")),
+            Decision::Deny
+        );
+        assert_eq!(
+            decision_from_outcome(&json!({"outcome":{"outcome":"cancelled"}})),
+            Decision::Deny
+        );
         assert_eq!(decision_from_outcome(&json!({})), Decision::Deny);
     }
 
@@ -993,7 +1318,10 @@ mod tests {
         tx.send(json!({"b":2})).unwrap();
         drop(tx);
         write_loop(&mut buf, rx).await.unwrap();
-        assert_eq!(String::from_utf8(buf).unwrap(), "{\"a\":\"line1\\nline2\"}\n{\"b\":2}\n");
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "{\"a\":\"line1\\nline2\"}\n{\"b\":2}\n"
+        );
     }
 
     // --- end to end over in-memory pipes against a fake endpoint ---
@@ -1009,7 +1337,9 @@ mod tests {
         let seen = count.clone();
         tokio::spawn(async move {
             loop {
-                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
                 let n = seen.fetch_add(1, Ordering::SeqCst);
                 let args = args.to_string();
                 tokio::spawn(async move {
@@ -1025,7 +1355,8 @@ mod tests {
                             json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
                         ]
                     };
-                    let mut body: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
+                    let mut body: String =
+                        chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
                     body.push_str("data: [DONE]\n\n");
                     let head = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
@@ -1112,7 +1443,12 @@ mod tests {
             };
             let server = tokio::spawn(serve_io(sr, sw, setup));
             let (cr, cw) = tokio::io::split(ours);
-            Self { lines: BufReader::new(cr).lines(), w: cw, server, store }
+            Self {
+                lines: BufReader::new(cr).lines(),
+                w: cw,
+                server,
+                store,
+            }
         }
 
         async fn send(&mut self, v: Value) {
@@ -1147,7 +1483,10 @@ mod tests {
             self.send(json!({"jsonrpc":"2.0","id":id,"method":"session/new","params":{"cwd":cwd,"mcpServers":[]}}))
                 .await;
             let (_, r) = self.recv_until(|m| m["id"] == id).await;
-            r["result"]["sessionId"].as_str().expect("sessionId").to_owned()
+            r["result"]["sessionId"]
+                .as_str()
+                .expect("sessionId")
+                .to_owned()
         }
 
         async fn prompt(&mut self, id: u64, sid: &str, text: &str) {
@@ -1172,7 +1511,9 @@ mod tests {
 
     fn updates<'a>(msgs: &'a [Value], kind: &str) -> Vec<&'a Value> {
         msgs.iter()
-            .filter(|m| m["method"] == "session/update" && m["params"]["update"]["sessionUpdate"] == kind)
+            .filter(|m| {
+                m["method"] == "session/update" && m["params"]["update"]["sessionUpdate"] == kind
+            })
             .map(|m| &m["params"]["update"])
             .collect()
     }
@@ -1187,7 +1528,8 @@ mod tests {
         assert_eq!(r["id"], 1);
         assert_eq!(r["result"]["protocolVersion"], 1);
 
-        c.send(json!({"jsonrpc":"2.0","id":2,"method":"session/fork","params":{}})).await;
+        c.send(json!({"jsonrpc":"2.0","id":2,"method":"session/fork","params":{}}))
+            .await;
         assert_eq!(c.recv().await["error"]["code"], METHOD_NOT_FOUND);
 
         c.send(json!({"jsonrpc":"2.0","id":3,"method":"session/new","params":{"cwd":"relative","mcpServers":[]}})).await;
@@ -1216,7 +1558,12 @@ mod tests {
         let finished = updates(&before, "tool_call_update");
         assert_eq!(finished.len(), 1);
         assert_eq!(finished[0]["status"], "completed");
-        assert!(finished[0]["content"][0]["content"]["text"].as_str().unwrap().contains("hi"));
+        assert!(
+            finished[0]["content"][0]["content"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("hi")
+        );
         let text: String = updates(&before, "agent_message_chunk")
             .iter()
             .map(|u| u["content"]["text"].as_str().unwrap())
@@ -1228,15 +1575,37 @@ mod tests {
         assert_eq!(saved.session.interface, Interface::Acp);
         assert_eq!(saved.session.state, State::Idle);
         assert_eq!(saved.session.title, "say hi");
-        let kinds: Vec<EventKind> = c.store.read_events(&sid).into_iter().map(|e| e.kind).collect();
-        assert!(matches!(&kinds[0], EventKind::UserMessage { text } if text == "say hi"), "{kinds:?}");
-        for want in ["tool_call", "permission_request", "permission_decision", "tool_result", "text_delta", "usage"] {
+        let kinds: Vec<EventKind> = c
+            .store
+            .read_events(&sid)
+            .into_iter()
+            .map(|e| e.kind)
+            .collect();
+        assert!(
+            matches!(&kinds[0], EventKind::UserMessage { text } if text == "say hi"),
+            "{kinds:?}"
+        );
+        for want in [
+            "tool_call",
+            "permission_request",
+            "permission_decision",
+            "tool_result",
+            "text_delta",
+            "usage",
+        ] {
             assert!(
-                kinds.iter().any(|k| serde_json::to_value(k).unwrap()["type"] == want),
+                kinds
+                    .iter()
+                    .any(|k| serde_json::to_value(k).unwrap()["type"] == want),
                 "no {want} in {kinds:?}"
             );
         }
-        assert!(matches!(kinds.last(), Some(EventKind::TurnDone { stop_reason: StopReason::EndTurn })));
+        assert!(matches!(
+            kinds.last(),
+            Some(EventKind::TurnDone {
+                stop_reason: StopReason::EndTurn
+            })
+        ));
 
         c.finish().await;
     }
@@ -1253,14 +1622,21 @@ mod tests {
             thor_core::provider::Message::user_text("earlier question"),
             thor_core::provider::Message {
                 role: thor_core::provider::Role::Assistant,
-                content: vec![thor_core::provider::Block::Text { text: "earlier answer".into() }],
+                content: vec![thor_core::provider::Block::Text {
+                    text: "earlier answer".into(),
+                }],
             },
         ];
         let mut r = Recorder::open(&c.store, &id);
         for k in thor_core::store::events_from_history(&history) {
             r.record(k).unwrap();
         }
-        c.store.save(&Saved { session: meta, history }).unwrap();
+        c.store
+            .save(&Saved {
+                session: meta,
+                history,
+            })
+            .unwrap();
 
         c.send(json!({"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":"nope","cwd":cwd,"mcpServers":[]}}))
             .await;
@@ -1276,7 +1652,11 @@ mod tests {
         let agent = updates(&before, "agent_message_chunk");
         assert_eq!(agent.len(), 1);
         assert_eq!(agent[0]["content"]["text"], "earlier answer");
-        assert!(before.iter().all(|m| m["params"]["sessionId"] == id.as_str()));
+        assert!(
+            before
+                .iter()
+                .all(|m| m["params"]["sessionId"] == id.as_str())
+        );
 
         // Prompts continue it, appending to the same log.
         c.prompt(3, &id, "and more").await;
@@ -1287,21 +1667,53 @@ mod tests {
         assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
         let saved = c.store.load(&id).unwrap();
         assert_eq!(saved.session.interface, Interface::Acp);
-        assert_eq!(saved.history[0], thor_core::provider::Message::user_text("earlier question"));
+        assert_eq!(
+            saved.history[0],
+            thor_core::provider::Message::user_text("earlier question")
+        );
         let evs = c.store.read_events(&id);
         assert!(evs.windows(2).all(|w| w[1].seq == w[0].seq + 1));
-        assert!(evs.iter().any(|e| matches!(&e.kind, EventKind::UserMessage { text } if text == "and more")));
+        assert!(
+            evs.iter()
+                .any(|e| matches!(&e.kind, EventKind::UserMessage { text } if text == "and more"))
+        );
 
-        // While another process holds the session's turn lock, prompts are refused.
-        let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
-        let holder = thor_core::store::Holder { pid: other.id(), interface: Interface::Cli };
-        std::fs::write(c.store.dir().join(format!("{id}.lock")), serde_json::to_vec(&holder).unwrap()).unwrap();
+        // Another device claims the session: this editor is cut off, and
+        // its prompts are refused naming the new holder.
+        let web = thor_core::lease::Holder::new("web-tab", Interface::Web, "web (Safari)");
+        let (_web_lease, before) = c.store.claim(&id, web).unwrap();
+        assert_eq!(before.unwrap().interface, Interface::Acp);
+        tokio::time::sleep(thor_core::lease::POLL_EVERY * 3).await;
         c.prompt(4, &id, "blocked").await;
         let (_, busy) = c.recv_until(|m| m["id"] == 4).await;
         assert_eq!(busy["error"]["code"], INVALID_REQUEST);
-        assert_eq!(busy["error"]["message"], format!("session {id} is running in thor (pid {})", other.id()));
-        other.kill().unwrap();
-        other.wait().unwrap();
+        let msg = busy["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("web (Safari)") && msg.contains("session/load"),
+            "{msg}"
+        );
+        // Nothing more was written by the cut-off editor.
+        assert!(
+            !c.store
+                .read_events(&id)
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::UserMessage { text } if text == "blocked"))
+        );
+
+        // Loading again claims it back, with a note saying from whom.
+        c.send(json!({"jsonrpc":"2.0","id":5,"method":"session/load","params":{"sessionId":id,"cwd":cwd,"mcpServers":[]}}))
+            .await;
+        let (before, done) = c.recv_until(|m| m["id"] == 5).await;
+        assert_eq!(done["result"], json!({}), "{done}");
+        let notes = updates(&before, "agent_message_chunk");
+        assert!(
+            notes.iter().any(|u| u["content"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("claimed from web (Safari)")),
+            "{notes:?}"
+        );
+        assert_eq!(c.store.holder(&id).unwrap().interface, Interface::Acp);
 
         c.finish().await;
     }
@@ -1312,14 +1724,44 @@ mod tests {
             EventKind::UserMessage { text: "q".into() },
             EventKind::TextDelta { text: "a".into() },
             EventKind::TextDelta { text: "b".into() },
-            EventKind::ToolCall { call_id: "c1".into(), tool: "read".into(), summary: "x.rs".into(), input: json!({"path":"x.rs"}) },
-            EventKind::ToolResult { call_id: "c1".into(), ok: true, summary: "ok".into(), output: "fn x".into() },
-            EventKind::ToolCall { call_id: "c2".into(), tool: "bash".into(), summary: "ls".into(), input: json!({}) },
-            EventKind::TurnDone { stop_reason: StopReason::Stopped },
+            EventKind::ToolCall {
+                call_id: "c1".into(),
+                tool: "read".into(),
+                summary: "x.rs".into(),
+                input: json!({"path":"x.rs"}),
+            },
+            EventKind::ToolResult {
+                call_id: "c1".into(),
+                ok: true,
+                summary: "ok".into(),
+                output: "fn x".into(),
+            },
+            EventKind::ToolCall {
+                call_id: "c2".into(),
+                tool: "bash".into(),
+                summary: "ls".into(),
+                input: json!({}),
+            },
+            EventKind::TurnDone {
+                stop_reason: StopReason::Stopped,
+            },
         ];
         let u = replay_updates(events, Path::new("/w"));
-        let kinds: Vec<&str> = u.iter().map(|v| v["sessionUpdate"].as_str().unwrap()).collect();
-        assert_eq!(kinds, ["user_message_chunk", "agent_message_chunk", "tool_call", "tool_call_update", "tool_call", "tool_call_update"]);
+        let kinds: Vec<&str> = u
+            .iter()
+            .map(|v| v["sessionUpdate"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "user_message_chunk",
+                "agent_message_chunk",
+                "tool_call",
+                "tool_call_update",
+                "tool_call",
+                "tool_call_update"
+            ]
+        );
         assert_eq!(u[1]["content"]["text"], "ab");
         assert_eq!(u[2]["locations"][0]["path"], "/w/x.rs");
         assert_eq!(u[5]["toolCallId"], "c2");
@@ -1370,7 +1812,10 @@ read line
         ]}}))
         .await;
         let (_, r) = c.recv_until(|m| m["id"] == 1).await;
-        let sid = r["result"]["sessionId"].as_str().expect("sessionId").to_owned();
+        let sid = r["result"]["sessionId"]
+            .as_str()
+            .expect("sessionId")
+            .to_owned();
 
         c.prompt(2, &sid, "greet").await;
         // No rule covers MCP tools, so the client is asked.
@@ -1402,13 +1847,22 @@ read line
         let (_, busy) = c.recv_until(|m| m["id"] == 3).await;
         assert_eq!(busy["error"]["code"], INVALID_REQUEST);
 
-        c.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":sid}})).await;
+        c.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":sid}}))
+            .await;
         // As the spec requires, the client answers the pending ask with `cancelled`.
-        c.send(json!({"jsonrpc":"2.0","id":ask["id"],"result":{"outcome":{"outcome":"cancelled"}}})).await;
+        c.send(
+            json!({"jsonrpc":"2.0","id":ask["id"],"result":{"outcome":{"outcome":"cancelled"}}}),
+        )
+        .await;
         let (before, done) = c.recv_until(|m| m["id"] == 2).await;
         assert_eq!(done["result"]["stopReason"], "cancelled", "{done}");
         let finished = updates(&before, "tool_call_update");
-        assert!(finished.iter().any(|u| u["toolCallId"] == "c1" && u["status"] == "failed"), "{before:?}");
+        assert!(
+            finished
+                .iter()
+                .any(|u| u["toolCallId"] == "c1" && u["status"] == "failed"),
+            "{before:?}"
+        );
 
         // The session is usable afterwards: the repaired history goes out and the turn ends.
         c.prompt(4, &sid, "and now?").await;

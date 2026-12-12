@@ -7,6 +7,7 @@ pub mod config;
 pub mod events;
 pub mod hooks;
 pub mod instructions;
+pub mod lease;
 pub mod mcp;
 pub mod permissions;
 pub mod provider;
@@ -85,6 +86,56 @@ pub fn rfc3339(secs: i64) -> String {
 }
 
 // Howard Hinnant's days-to-civil algorithm.
+/// Seconds since the Unix epoch, now.
+pub fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Parse the RFC 3339 UTC times thor writes (`2026-12-12T05:04:00Z`, a
+/// fraction of a second is ignored) into seconds since the epoch.
+pub fn parse_rfc3339(s: &str) -> Option<i64> {
+    let s = s.strip_suffix('Z')?;
+    let (date, time) = s.split_once('T')?;
+    let mut d = date.splitn(3, '-').map(|v| v.parse::<i64>().ok());
+    let (y, m, day) = (d.next()??, d.next()??, d.next()??);
+    let time = time.split('.').next()?;
+    let mut t = time.splitn(3, ':').map(|v| v.parse::<i64>().ok());
+    let (hh, mm, ss) = (t.next()??, t.next()??, t.next()??);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&day) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    Some(days_from_civil(y, m as u32, day as u32) * 86_400 + hh * 3600 + mm * 60 + ss)
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = (m as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// An RFC 3339 time as `HH:MM` in this machine's local time zone, for
+/// messages such as "claimed at 15:12". Unparsable input is returned as is.
+pub fn local_hm(rfc: &str) -> String {
+    let Some(secs) = parse_rfc3339(rfc) else {
+        return rfc.to_owned();
+    };
+    let t = secs as libc::time_t;
+    // SAFETY: localtime_r writes only into `tm`, which outlives the call.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        let rem = secs.rem_euclid(86_400);
+        return format!("{:02}:{:02} UTC", rem / 3600, rem % 3600 / 60);
+    }
+    format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+}
+
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
@@ -119,6 +170,21 @@ mod tests {
         assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
         assert_eq!(rfc3339(1_796_871_840), "2026-12-10T03:04:00Z");
         assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn parses_rfc3339_back() {
+        for secs in [0, 951_782_400, 1_796_871_840, 4_102_444_799] {
+            assert_eq!(parse_rfc3339(&rfc3339(secs)), Some(secs));
+        }
+        assert_eq!(
+            parse_rfc3339("2026-12-10T03:04:00.123Z"),
+            Some(1_796_871_840)
+        );
+        assert_eq!(parse_rfc3339("2026-12-10 03:04:00"), None);
+        assert_eq!(parse_rfc3339("nonsense"), None);
+        assert_eq!(local_hm("nonsense"), "nonsense");
+        assert_eq!(local_hm(&now_rfc3339()).len(), 5);
     }
 
     #[test]

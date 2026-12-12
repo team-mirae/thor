@@ -85,7 +85,7 @@ fn read_doc(path: &Path) -> Result<DocumentMut, EditError> {
 fn write_doc(path: &Path, doc: &DocumentMut) -> Result<(), EditError> {
     let mut text = doc.to_string();
     if !path.exists() {
-        text = format!("# Operator config for thor/thord. Users pick an endpoint by name.\n\n{text}");
+        text = format!("# thor config, shared by thor, thord and editors (ACP).\n\n{text}");
     }
     Config::from_toml(&text).map_err(EditError::Invalid)?;
     let io = |e: std::io::Error| EditError::Io { path: path.into(), err: e.to_string() };
@@ -237,7 +237,7 @@ mod tests {
         assert_eq!(ep.model(), "claude-sonnet-5-5");
         assert_eq!(ep.models, ["claude-opus-5-5"]);
         let text = std::fs::read_to_string(&p).unwrap();
-        assert!(text.starts_with("# Operator config"), "{text}");
+        assert!(text.starts_with("# thor config"), "{text}");
         assert!(!text.contains("api_key_env"), "default env is not written: {text}");
 
         let mut ol = anthropic();

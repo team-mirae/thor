@@ -6,6 +6,7 @@
 
 mod acp;
 mod auth_ui;
+mod prompt_ui;
 mod setup_ui;
 mod store;
 
@@ -230,7 +231,7 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
         let text = match next.take() {
             Some(t) => t,
             None if !interactive => break,
-            None => match host.read_prompt().await {
+            None => match host.read_prompt(&status_lines(&agent, Some(&cfg_path))).await {
                 Some(t) if t.trim().is_empty() => continue,
                 Some(t) => t,
                 None => break,
@@ -737,6 +738,62 @@ fn list_sessions(p: Painter) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Everything the prompt panel shows about the session, as label/value rows.
+/// Nothing is abbreviated away: each row says what it is and where it comes from.
+fn status_lines(agent: &Agent, cfg_path: Option<&Path>) -> Vec<(String, String)> {
+    use thor_core::auth::KeySource;
+    let ep = &agent.endpoint;
+    let protocol = match ep.protocol {
+        thor_core::config::Protocol::Anthropic => "Anthropic Messages API",
+        thor_core::config::Protocol::Openai => "OpenAI Chat Completions API",
+    };
+    let key = if !ep.key_required {
+        "not needed (this endpoint takes no key)".to_owned()
+    } else {
+        match ep.key_source() {
+            KeySource::Env(v) => format!("from the environment variable {v}"),
+            KeySource::Saved => "saved with /auth in ~/.local/share/thor/auth.json".to_owned(),
+            KeySource::None => format!("missing - /auth to save one, or set {}", ep.key_env()),
+        }
+    };
+    let window = ep.context_window();
+    let used = agent.usage.input_tokens;
+    let compaction = match agent.compaction {
+        thor_core::compact::Compaction::Summary => "summarise older turns automatically at 80% of the window",
+        thor_core::compact::Compaction::Truncate => "drop older turns automatically at 80% of the window",
+        thor_core::compact::Compaction::Off => "off - only /compact shortens the history",
+    };
+    let sb = thor_core::sandbox::active();
+    let sandbox = match sb.backend {
+        thor_core::sandbox::Backend::None => "none - bash and file writes run unrestricted".to_owned(),
+        b => format!("{} - bash and writes limited to the working directory and temp dirs", b.name()),
+    };
+    let rules = agent.rules.rules().len();
+    let rules_from = agent.rules.source.as_ref().map(|p| tilde(p)).unwrap_or_else(|| "built-in defaults".into());
+    let mcp = match &agent.mcp {
+        None => "none configured".to_owned(),
+        Some(m) => {
+            let st = m.status();
+            let ok = st.iter().filter(|s| s.ok).count();
+            let tools: usize = st.iter().map(|s| s.tools.len()).sum();
+            format!("{ok} of {} servers running, {tools} tools · `thor mcp list` for details", st.len())
+        }
+    };
+    vec![
+        ("endpoint".into(), format!("{} · {} · {}", ep.name, protocol, ep.base_url)),
+        ("model".into(), format!("{} · /models to change", ep.model())),
+        ("API key".into(), key),
+        ("directory".into(), tilde(&agent.cwd)),
+        ("session".into(), format!("{} · resume later with thor --resume {}", agent.session_id, agent.session_id)),
+        ("tokens".into(), format!("{} in, {} out so far · context window {}", group(used), group(agent.usage.output_tokens), group(window))),
+        ("compaction".into(), compaction.into()),
+        ("sandbox".into(), sandbox),
+        ("permissions".into(), format!("{rules} rules from {rules_from}; the last matching rule wins, unmatched tools ask")),
+        ("MCP".into(), mcp),
+        ("config".into(), cfg_path.map(tilde).unwrap_or_else(|| "none found".into())),
+    ]
+}
+
 /// The terminal host: prints events and asks permission on stdin.
 struct Cli {
     p: Painter,
@@ -751,6 +808,8 @@ struct Cli {
     text_open: bool,
     /// Description of each running `task` call, by call id.
     tasks: std::collections::HashMap<String, String>,
+    /// Prompts sent this run, for up/down recall.
+    history: Vec<String>,
 }
 
 impl Cli {
@@ -768,7 +827,7 @@ impl Cli {
                 }
             });
         }
-        Self { p, interactive, lines, want, waiting: false, text_open: false, tasks: Default::default() }
+        Self { p, interactive, lines, want, waiting: false, text_open: false, tasks: Default::default(), history: Vec::new() }
     }
 
     async fn next_line(&mut self) -> Option<String> {
@@ -803,7 +862,23 @@ impl Cli {
         matches!(answer.trim(), "y" | "yes")
     }
 
-    async fn read_prompt(&mut self) -> Option<String> {
+    async fn read_prompt(&mut self, status: &[(String, String)]) -> Option<String> {
+        if self.can_take_over() && std::io::stdin().is_terminal() {
+            let (p, hist) = (self.p, self.history.clone());
+            let line = match tokio::task::block_in_place(|| prompt_ui::read(p, &hist, status)) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("{} {e}", p.red("error:"));
+                    None
+                }
+            };
+            if let Some(l) = &line {
+                if !l.trim().is_empty() && self.history.last() != Some(l) {
+                    self.history.push(l.clone());
+                }
+            }
+            return line;
+        }
         eprint!("{} ", self.p.red("›"));
         let _ = std::io::stderr().flush();
         tokio::select! {

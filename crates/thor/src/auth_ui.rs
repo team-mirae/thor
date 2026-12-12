@@ -121,10 +121,10 @@ impl SecretInput {
 }
 
 /// Puts the terminal in raw mode and restores it on drop, including on panic unwinds.
-struct Raw;
+pub(crate) struct Raw;
 
 impl Raw {
-    fn on() -> std::io::Result<Self> {
+    pub(crate) fn on() -> std::io::Result<Self> {
         terminal::enable_raw_mode()?;
         let _ = execute!(std::io::stderr(), event::EnableBracketedPaste);
         Ok(Raw)

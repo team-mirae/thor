@@ -313,7 +313,7 @@ async fn run(args: Args, p: Painter) -> anyhow::Result<()> {
                     continue;
                 }
                 ("models" | "model", arg) => {
-                    models_cmd(p, &cfg_path, &mut agent, arg, host.can_take_over()).await;
+                    models_cmd(p, &mut agent, arg, host.can_take_over()).await;
                     continue;
                 }
                 ("update", arg) => {
@@ -603,7 +603,7 @@ async fn providers_menu(p: Painter, cfg: &mut Config, cfg_path: &std::path::Path
 
 /// `/models [ID]`: pick the model for this session, optionally saving it as
 /// the endpoint's default.
-async fn models_cmd(p: Painter, cfg_path: &std::path::Path, agent: &mut Agent, arg: Option<&str>, tty: bool) {
+async fn models_cmd(p: Painter, agent: &mut Agent, arg: Option<&str>, tty: bool) {
     let chosen = match arg {
         Some(id) => id.to_owned(),
         None if !tty => {
@@ -622,17 +622,13 @@ async fn models_cmd(p: Painter, cfg_path: &std::path::Path, agent: &mut Agent, a
         },
     };
     agent.endpoint.model = Some(chosen.clone());
-    eprintln!("{}", p.dim(&format!("  model {chosen} · endpoint {}", agent.endpoint.name)));
-    if !tty {
-        return;
-    }
-    let rows = vec!["Just this session".to_owned(), format!("Also save as {}'s default", agent.endpoint.name)];
-    if let Ok(Some(1)) = tokio::task::block_in_place(|| auth_ui::pick(p, "Keep it?", &rows, 0)) {
-        match thor_core::setup::set_model(cfg_path, &agent.endpoint.name, &chosen) {
-            Ok(()) => eprintln!("{}", p.dim(&format!("  saved in {}", cfg_path.display()))),
-            Err(e) => eprintln!("{} {e}", p.red("error:")),
-        }
-    }
+    eprintln!(
+        "{}",
+        p.dim(&format!(
+            "  model {chosen} for this session only · the default for {} is set in settings (thor endpoints model {} ID)",
+            agent.endpoint.name, agent.endpoint.name
+        ))
+    );
 }
 
 /// `thor setup`: the guided way to add a provider.

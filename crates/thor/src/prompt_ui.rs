@@ -14,7 +14,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 /// Slash commands, in order: name, arguments, what it does.
 pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("providers", "[NAME]", "List every endpoint with its URL, model and whether it has a key, and pick one with the arrow keys, or choose \"add a provider\" to run setup. With NAME, switch to that endpoint directly. Also /endpoint."),
-    ("models", "[ID]", "Ask the endpoint for its models and pick one for this session; you can also save it as the endpoint's default. With ID, use that model directly."),
+    ("models", "[ID]", "Ask the endpoint for its models and pick one for this session only. With ID, use that model directly. The default model is set in settings (thor endpoints model NAME ID), not here."),
     ("auth", "", "Set, replace or remove the API key of an endpoint. The key is typed masked and saved in ~/.local/share/thor/auth.json (readable only by you). An environment variable, if set, still wins."),
     ("setup", "", "Add a provider step by step: Anthropic, OpenAI, OpenRouter, Gemini, Groq, Mistral, xAI, DeepSeek, Ollama or a custom URL. Writes the operator config and switches to it."),
     ("effort", "[LEVEL]", "Set the reasoning effort for this session, e.g. /effort high. Without LEVEL, list the levels this endpoint accepts. /effort default lets the model decide. The panel shows N/A where the endpoint has no effort setting."),
